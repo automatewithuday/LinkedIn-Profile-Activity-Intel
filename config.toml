@@ -25,8 +25,10 @@ outreach_ready_threshold = 0.4   # linkedin_outreach_ready = noul probability >=
 workers = 8
 
 # --- TypeSafe questions. State sent per profile: {"summary": {...}, "evidence": [...]} ---
-# evidence items: posts/reposts/comments carry exact "age_days"; reactions carry "age_days_at_most"
-# (LinkedIn exposes no reaction timestamp; a reaction cannot be older than the post it is on).
+# evidence items: posts/reposts/comments carry exact "age_days". A reaction carries exact "age_days" when the provider
+# returned a real reaction time later than its post (HarvestAPI through treg does since 2026-12-22); otherwise it carries
+# "age_days_at_most", the age of the post it is on (a reaction cannot be older than its post). summary counts the two cases
+# as reaction_exact_dated_count / reaction_lower_bound_count.
 # Ages are days with one decimal (30.9 = just over 30 days). summary may list "sources_unavailable" when a treg call failed or a source was left out.
 
 [questions.activity_status]
@@ -53,9 +55,9 @@ type = "score"
 instructions = "How strongly does the evidence support a conclusion about when this person was last active on LinkedIn?"
 labels = ["low", "medium", "high"]
 criteria = [
-  "Very little evidence, or only reactions on old posts where the true reaction date is unknown.",
+  "Very little evidence, or only reactions with age_days_at_most: reactions on old posts where the true reaction date is unknown.",
   "Some dated evidence, but it is sparse or comes from a single kind of activity.",
-  "Multiple pieces of evidence with exact dates, such as the person's own posts or comments, that agree with each other.",
+  "Multiple pieces of evidence with exact dates (age_days), such as the person's own posts, comments or reactions with a known reaction time, that agree with each other.",
 ]
 
 [questions.linkedin_outreach_ready]

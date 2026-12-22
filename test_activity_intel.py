@@ -22,7 +22,8 @@ comment = lambda days, who="jane": {"linkedinUrl": f"https://lnkd/c{days}", "cre
                                     "actor": {"linkedinUrl": f"https://www.linkedin.com/in/{who}?miniProfileUrn=x"}}
 reaction = lambda days, who="jane": {"action": "likes this", "actor": {"linkedinUrl": f"https://www.linkedin.com/in/{who}?x=1"},
                                      "post": {"linkedinUrl": f"https://lnkd/rp{days}", "author": {"publicIdentifier": "someone-else"},
-                                              "postedAt": {"timestamp": ms(days)}}}
+                                              "postedAt": {"timestamp": ms(days)}}}  # no reaction time: dated by the post
+reacted = lambda post_days, days, who="jane": reaction(post_days, who) | {"createdAtTimestamp": ms(days), "createdAt": iso(days)}
 
 
 class FakeTS:
@@ -151,8 +152,8 @@ def test_explain_reaction_only_lurker_and_no_evidence():
     row = dict.fromkeys(FIELDS) | facts | {"linkedin_outreach_ready": True, "outreach_ready_probability": 0.71,
                                            "activity_status": "active", "activity_level": "moderate", "activity_confidence": "medium"}
     text = explain(row, NOW)
-    assert text.startswith("Worth reaching out") and "at most 3d old" in text
-    assert "0 own posts, 0 reposts, 1 comments, 2 reactions" in text and "last own post 430d ago" in text and "lower bounds" in text
+    assert text.startswith("Worth reaching out") and "a reaction on a post from 3d ago (so the reaction is at most 3d old)" in text
+    assert "0 own posts, 0 reposts, 1 comments, 2 reactions" in text and "last own post 430d ago" in text and "lower bound" in text
     empty = analyze("https://www.linkedin.com/in/jane", EMPTY, [], NOW, CFG, None, None)
     assert "No public posts" in empty["outreach_reason"]
 
@@ -281,13 +282,47 @@ def test_dry_run_numbers_match_what_fetch_authorizes(tmp_path):
     assert "in the last 30 days" not in explain(dict.fromkeys(FIELDS), NOW, None)
 
 
-def test_reaction_only_confidence_is_capped_at_medium():
+def test_reaction_only_confidence_is_capped_at_medium_only_when_every_reaction_is_a_bound():
     row = analyze("https://www.linkedin.com/in/jane", grouped_for("jane", reactions=[reaction(1), reaction(2)]), [],
                   NOW, CFG, FakeTS(conf=2.0), None)
     assert row["activity_confidence"] == "medium"
     row = analyze("https://www.linkedin.com/in/jane", grouped_for("jane", [post(1)], reactions=[reaction(1)]), [],
                   NOW, CFG, FakeTS(conf=2.0), None)
     assert row["activity_confidence"] == "high"
+    row = analyze("https://www.linkedin.com/in/jane", grouped_for("jane", reactions=[reacted(3, 1.2), reaction(2)]), [],
+                  NOW, CFG, FakeTS(conf=2.0), None)
+    assert row["activity_confidence"] == "high"  # one exactly dated reaction is an exact date
+
+
+def test_reaction_time_from_the_provider_two_cases():
+    # case 1: a reaction time strictly later than the post is the exact date
+    facts, ev = build_evidence([], [], [reacted(5, 1.2)], NOW, WIN)
+    assert ev == [{"type": "reaction", "age_days": ev[0]["age_days"]}] and abs(ev[0]["age_days"] - 1.2) < 1e-6
+    assert facts["days_since_last_activity"] == 1.2 and facts["last_activity_type"] == "reaction"  # not rounded up
+    assert facts["most_recent_exact_activity_at"] == facts["recent_activity_evidence_at"]
+    assert facts["most_recent_exact_activity_at"].startswith("2026-09-20T19:12")  # 1.2 days before NOW: the reaction time, not the post
+    assert (facts["reaction_exact_dated_count"], facts["reaction_lower_bound_count"]) == (1, 0)
+    assert facts["most_recent_activity_url"] == "https://lnkd/rp5"
+    # case 2: equal to the post (Apify-era copy), earlier than the post, missing, malformed or in the future -> post date, a bound
+    for it in (reacted(5, 5), reacted(5, 6), reaction(5), reaction(5) | {"createdAt": "bad-date"}, reacted(5, -2)):
+        facts, ev = build_evidence([], [], [it], NOW, WIN)
+        assert ev == [{"type": "reaction", "age_days_at_most": 5.0}], it
+        assert facts["days_since_last_activity"] == 5.0 and facts["most_recent_exact_activity_at"] is None
+        assert (facts["reaction_exact_dated_count"], facts["reaction_lower_bound_count"]) == (0, 1)
+    # mixed: the exact reaction is the newest and its time is used; the bound one still counts and shows in the summary
+    facts, ev = build_evidence([post(10)], [], [reacted(4, 2.04), reaction(3)], NOW, WIN)
+    assert facts["days_since_last_activity"] == 2.0 and facts["most_recent_exact_activity_at"] == facts["recent_activity_evidence_at"]
+    assert (facts["reaction_exact_dated_count"], facts["reaction_lower_bound_count"]) == (1, 1)
+    assert [sorted(e) for e in ev[1:]] == [["age_days", "type"], ["age_days_at_most", "type"]]
+    ts = FakeTS()
+    row = analyze("https://www.linkedin.com/in/jane", grouped_for("jane", [post(10)], reactions=[reacted(4, 2.04), reaction(3)]), [],
+                  NOW, CFG, ts, None)
+    assert ts.seen["state"]["summary"]["reaction_exact_dated_count"] == 1 and ts.seen["state"]["summary"]["reaction_lower_bound_count"] == 1
+    assert "most recent evidence is a reaction 2d ago." in row["outreach_reason"] and "lower bound" not in row["outreach_reason"]
+    # a bound reaction on top is still worded as a bound, even next to an exactly dated older one
+    row = analyze("https://www.linkedin.com/in/jane", grouped_for("jane", reactions=[reaction(1), reacted(6, 2)]), [], NOW, CFG, FakeTS(), None)
+    assert "a reaction on a post from 1d ago (so the reaction is at most 1d old)" in row["outreach_reason"] and "lower bound" in row["outreach_reason"]
+    assert row["activity_confidence"] == "high"  # the older reaction has an exact date, so no ceiling
 
 
 def test_latest_activity_metadata_and_sample_caps():
@@ -350,9 +385,11 @@ def test_live_harvestapi_shape_2026_12_22():
     assert attribute("comments", comments, ["jane"])[1] == 0 and attribute("reactions", reactions, ["jane"])[1] == 0
     facts, evidence = build_evidence([], comments, reactions, NOW, caps={"posts": 5, "comments": 5, "reactions": 5})
     assert facts["comment_evidence_count"] == 2 and facts["reaction_evidence_count"] == 5 and facts["rejected_evidence_count"] == 0
-    assert facts["most_recent_comment_url"] == "https://lnkd/c1" and facts["most_recent_activity_url"] == "https://lnkd/c1"
-    # reactions are dated by the post (lower bound), not by the newer createdAt the provider now sends
-    assert evidence[-5]["age_days_at_most"] == 1.0 and facts["days_since_last_activity"] == 1.0
+    assert facts["most_recent_comment_url"] == "https://lnkd/c1" and facts["most_recent_activity_url"] == "https://lnkd/rp1"
+    # reactions are dated by the provider's createdAt (later than the post), so the 0.5d-old reaction is the newest exact item
+    assert evidence[-5] == {"type": "reaction", "age_days": 0.5} and facts["days_since_last_activity"] == 0.5
+    assert facts["most_recent_exact_activity_at"] == facts["recent_activity_evidence_at"]
+    assert (facts["reaction_exact_dated_count"], facts["reaction_lower_bound_count"]) == (5, 0)
 
 
 def test_trim_keeps_the_newest_inside_the_window():

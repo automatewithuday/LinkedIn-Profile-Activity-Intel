@@ -43,14 +43,15 @@ Options: `--limit N`, `--config path`, `--out dir`, `--sources posts,comments,re
 |---|---|---|
 | `linkedin_outreach_ready`, `outreach_ready_probability` | TypeSafe | THE verdict: is this profile worth reaching out to on LinkedIn now. Probability ≥ `judge.outreach_ready_threshold`; sort by probability to prioritise |
 | `outreach_reason` | code | plain-English reasoning assembled from the facts + Jev's answers (TypeSafe cannot write text; no LLM involved) |
-| `days_since_last_activity`, `last_activity_type`, `most_recent_activity_url` | code | newest evidence of any kind (days, 1 decimal; rounded UP for reactions since it is an upper bound); the URL for a `reaction` is the post reacted to. TypeSafe receives the unrounded ages |
+| `days_since_last_activity`, `last_activity_type`, `most_recent_activity_url` | code | newest evidence of any kind (days, 1 decimal; rounded UP only when the newest item is a reaction dated by its post, since then it is an upper bound); the URL for a `reaction` is the post reacted to. TypeSafe receives the unrounded ages |
 | `activity_status` | TypeSafe | `active` (≤30d) / `stale` (31–90d) / `inactive` (>90d); `no_activity_observed` set by code when no evidence (= nothing inside `posted_limit`); null if fetch failed |
 | `activity_level` | TypeSafe | `minimal` / `low` / `moderate` / `high` (`none` when no evidence) |
 | `activity_confidence` | TypeSafe | `low` / `medium` / `high`: how well the evidence supports the timing; code caps it at `medium` when no exactly-dated evidence exists |
 | `typesafe_status_confidence` | TypeSafe | 0–1 concentration of the status choice |
 | `status_matches_date_rule` | code | false = Jev disagreed with the plain 30/90-day rule; review these |
 | `active_7d/30d/90d`, `recent_activity_evidence_at` | code | from the newest evidence of any kind; windows are tested in ms (30.9 days is not "within 30") |
-| `most_recent_exact_activity_at` | code | newest post/repost/comment, the newest exactly-dated action; null for reaction-only profiles |
+| `most_recent_exact_activity_at` | code | newest post/repost/comment/exactly dated reaction; null when the only evidence is reactions dated by their post |
+| `reaction_exact_dated_count`, `reaction_lower_bound_count` | code | reactions with a real reaction time vs reactions dated by their post; they sum to `reaction_evidence_count` |
 | `samples_at_cap` | code | sources that returned as many items as the cap allows (`posts,comments,reactions`): newer activity may exist outside the sample |
 | `rejected_evidence_count` | code | items dropped for a missing/malformed/future timestamp; sets `data_quality_warning` |
 | `most_recent_observed_authored_post_at` / `_comment_at`, `most_recent_post_url` / `_comment_url` | code | null = not observed in the sample, not "never" |
@@ -58,9 +59,12 @@ Options: `--limit N`, `--config path`, `--out dir`, `--sources posts,comments,re
 | `success`, `status_code`, `data_quality_warning`, `error` | code | 502 when a source or TypeSafe failed for THIS profile (`success` false only when nothing came back or judging failed); 500 for an unexpected per-profile exception; `error` accumulates every message. A failed fetch leaves `activity_status` null, never `no_activity_observed` |
 
 ## Reaction dating rule
-LinkedIn exposes no timestamp for a reaction. A reaction cannot be older than the post it is on, so
-the post's date is used as a lower bound: a reaction on a 5-day-old post proves activity within 7 days.
-A reaction on an old post proves nothing recent and is never counted as recent.
+Two cases per reaction. Exact: the item's `createdAt` is strictly later than `post.postedAt` (HarvestAPI via treg
+sends a real reaction time since 2026-12-22); it is used as the exact date and treated like a comment (`age_days`).
+Lower bound: `createdAt` missing, malformed, equal to or earlier than the post date; then the post's date is used
+(`age_days_at_most`): a reaction cannot be older than the post it is on, so a reaction on a 5-day-old post proves
+activity within 7 days, and one on an old post proves nothing recent. The confidence ceiling of `medium` applies
+only when every piece of evidence is a lower-bound reaction.
 
 ## Verified against live output
 treg data layer (2026-12-22, 5 profiles, `--free --fetch-only`, 5 calls, 0 failed, $0 charged):
@@ -78,8 +82,9 @@ treg data layer (2026-12-22, 5 profiles, `--free --fetch-only`, 5 calls, 0 faile
   refusal but still prints it. REST reads the charge from the `x-treg-cost-micro` header. Both go through `treg_call()`.
 
 Carried over from the Apify version (2026-09-22, 2026-10-20), still true of the item shapes:
-- Reaction items have `createdAt`/`createdAtTimestamp`, but they equal `post.postedAt` to the millisecond, not a real
-  reaction time. Keep the lower-bound rule; do not "upgrade" to `createdAt`.
+- Reaction `createdAt`/`createdAtTimestamp` equalled `post.postedAt` to the millisecond in Apify-era data; since
+  2026-12-22 treg's HarvestAPI route sends a real reaction time. `reacted_at()` handles both: exact when later than the
+  post, else the post date as a lower bound. Do not drop the fallback.
 - Comments are NOT returned newest-first; `trim()` sorts the page before keeping the newest `max_comments`.
 - Reposts: `postedAt` equals `repostedAt` (the person's own action time). Code counts them as `repost` evidence, never as
   authored posts.
