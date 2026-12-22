@@ -1,5 +1,7 @@
 # LinkedIn Profile Activity Intel
 
+Full walkthrough: [martechs.io/playbooks/linkedin-activity-intel](https://martechs.io/playbooks/linkedin-activity-intel?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=LinkedIn-Profile-Activity-Intel)
+
 **Qualify your LinkedIn outreach list before you send a single message.**
 
 If you run LinkedIn outreach campaigns, you only want to reach people who actually use LinkedIn. Messaging someone who last logged in eight months ago wastes a connection request, a seat and a follow-up sequence. This tool checks each profile's public activity and tells you who is worth contacting on LinkedIn right now, with the reason, so you add only active profiles to your campaign.
