@@ -94,7 +94,8 @@ def attribute(kind, items, usernames):
 def _ts(kind, it, now_ms=math.inf):
     """Evidence timestamp in ms, or None when missing, malformed or in the future (>1h: clock-skew tolerance).
     For reactions this is the post's date: a lower bound on when the reaction happened.
-    (Reaction items do carry createdAt, but live data shows it is a millisecond-exact copy of post.postedAt.)"""
+    (Reaction items also carry createdAt. In the Apify-era data it was a copy of post.postedAt; the 2026-12-22 treg sample
+    had it 0.02 to 5 days after the post. Using it would be a rule change, so the post date stays the evidence date.)"""
     try:
         if kind == "comments":
             t = it.get("createdAtTimestamp")

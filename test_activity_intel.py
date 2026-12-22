@@ -329,6 +329,32 @@ def test_harvestapi_items_get_the_query_echo_attribute_relies_on():
     assert reacts[0]["post"]["postedAt"]["timestamp"] == ms(2) and attribute("reactions", reacts, ["jane"])[1] == 0
 
 
+def test_live_harvestapi_shape_2026_12_22():
+    """Field names and counts as treg served them on 2026-12-22 (5 profiles, 15 calls): a comment and a reaction
+    page in the live shape, including the reaction createdAt that now differs from the post date."""
+    jane = "https://www.linkedin.com/in/jane"
+    stamp = lambda days: {"timestamp": ms(days), "date": iso(days), "postedAgoShort": "1d", "postedAgoText": "1 day ago"}
+    live_comment = lambda days: {"id": "c", "linkedinUrl": f"https://lnkd/c{days}", "commentary": "x", "commentaryAttributes": [],
+                                 "createdAt": iso(days), "createdAtTimestamp": ms(days), "edited": False, "pinned": False,
+                                 "contributed": False, "engagement": {}, "postId": "p",
+                                 "actor": {"id": "1", "name": "Jane", "linkedinUrl": f"https://www.linkedin.com/in/jane", "type": "profile"},
+                                 "post": {"id": "p", "linkedinUrl": f"https://lnkd/cp{days}", "author": {}, "postedAt": stamp(days + 1)}}
+    live_reaction = lambda post_days, reacted_days: {"id": "r", "action": "Jane likes this", "linkedinUrl": f"https://lnkd/r{post_days}",
+                                                     "createdAt": iso(reacted_days), "createdAtTimestamp": ms(reacted_days), "postId": "p",
+                                                     "actor": {"id": "1", "linkedinUrl": "https://www.linkedin.com/in/jane", "picture": None},
+                                                     "post": {"id": "p", "linkedinUrl": f"https://lnkd/rp{post_days}", "author": {},
+                                                              "postedAt": stamp(post_days)}}
+    comments = trim("comments", map_items("comments", harvest(*(live_comment(d) for d in (40, 3, 1))), jane), 5, NOW, "month")
+    reactions = trim("reactions", map_items("reactions", harvest(*(live_reaction(d, d - 0.5) for d in range(1, 8))), jane), 5, NOW, "month")
+    assert [len(comments), len(reactions)] == [2, 5]  # one comment outside 30 days dropped; reactions capped at 5, newest first
+    assert attribute("comments", comments, ["jane"])[1] == 0 and attribute("reactions", reactions, ["jane"])[1] == 0
+    facts, evidence = build_evidence([], comments, reactions, NOW, caps={"posts": 5, "comments": 5, "reactions": 5})
+    assert facts["comment_evidence_count"] == 2 and facts["reaction_evidence_count"] == 5 and facts["rejected_evidence_count"] == 0
+    assert facts["most_recent_comment_url"] == "https://lnkd/c1" and facts["most_recent_activity_url"] == "https://lnkd/c1"
+    # reactions are dated by the post (lower bound), not by the newer createdAt the provider now sends
+    assert evidence[-5]["age_days_at_most"] == 1.0 and facts["days_since_last_activity"] == 1.0
+
+
 def test_trim_keeps_the_newest_inside_the_window():
     cs = [comment(40), comment(3), comment(9), comment(1), {"linkedinUrl": "x", "createdAt": "bad"}]
     kept = trim("comments", cs, 2, NOW, "month")
