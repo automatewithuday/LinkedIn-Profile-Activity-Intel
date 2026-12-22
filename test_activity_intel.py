@@ -2,18 +2,18 @@ import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
-from activity_intel import (ACTORS, FIELDS, WINDOWS, analyze, attribute, build_evidence, estimate_cost, explain,
-                            fetch, load_raw, load_urls, run_cap, username)
+from activity_intel import (FREE_SOURCES, SOURCES, FIELDS, WINDOWS, analyze, attribute, build_evidence, call_ceiling,
+                            endpoint, estimate_cost, explain, fetch, hard_cap, load_raw, load_urls, map_items, treg_call,
+                            trim, username)
 
 NOW = datetime(2026, 9, 22, tzinfo=timezone.utc)
 WIN = WINDOWS
-CFG = {"fetch": {"max_posts": 5, "max_comments": 5, "max_reactions": 10, "chunk_size": 50,
-                 "include_reposts": True, "include_quote_posts": True, "posted_limit": "month"},
-       "prices_usd_per_1000": {"posts": 1.5, "comments": 2.0, "reactions": 2.0},
+CFG = {"fetch": {"max_posts": 5, "max_comments": 5, "max_reactions": 10, "posted_limit": "month"},
+       "prices_usd_per_call": {"posts": 0.004, "comments": 0.004, "reactions": 0.004},
        "judge": {"model": "jev-latest", "outreach_ready_threshold": 0.5, "workers": 1},
        "questions": {"activity_level": {"labels": ["minimal", "low", "moderate", "high"]},
                      "activity_confidence": {"labels": ["low", "medium", "high"]}}}
-EMPTY = {k: {} for k in ACTORS}
+EMPTY = {k: {} for k in SOURCES}
 ms = lambda days: int((NOW - timedelta(days=days)).timestamp() * 1000)
 
 post = lambda days, who="jane": {"type": "post", "linkedinUrl": f"https://lnkd/p{days}",
@@ -40,32 +40,39 @@ class FakeTS:
                   nouls={"linkedin_outreach_ready": NS(noul=n)})
 
 
-class FakeApify:
-    """client.actor(name).call(...) -> run; client.dataset(id).list_items().items; client.run(id).log().get().
-    `plan` maps kind -> (status, items) or Exception; `logs` maps kind -> actor log text."""
-    def __init__(self, plan, logs=None):
-        self.plan, self.calls, self.logs = plan, [], logs or {}
+def iso(days):
+    return (NOW - timedelta(days=days)).isoformat().replace("+00:00", "Z")
 
-    def actor(self, name):
-        kind = next(k for k, v in ACTORS.items() if v == name)
-        def call(run_input, max_total_charge_usd, logger):
-            self.calls.append((kind, run_input, max_total_charge_usd))
-            got = self.plan[kind]
-            if isinstance(got, Exception):
-                raise got
-            status, items = got
-            self.data = getattr(self, "data", {}) | {kind: items}
-            return NS(id=f"run-{kind}", status=status, status_message="msg", charged_event_counts={"post": len(items)},
-                      default_dataset_id=kind)
-        return NS(call=call)
 
-    def run(self, id_):
-        kind = id_.removeprefix("run-")
-        return NS(log=lambda: NS(get=lambda: self.logs.get(kind, "")),
-                  get=lambda: NS(charged_event_counts={"post": len(self.data[kind])}, usage_total_usd=0.01))
+# a row of treg.linkedin.user.posts output.posts, as served live by crawl4ai on 2026-12-22
+rpost = lambda days, author="jane", kind="post": {"author": "Jane", "author_url": f"https://www.linkedin.com/in/{author}",
+                                                   "author_headline": "x", "author_avatar": None, "kind": kind, "likes": 3, "comments": 0,
+                                                   "reposts": None, "media": None, "posted_at": iso(days), "text": "hello",
+                                                   "url": f"https://www.linkedin.com/feed/update/urn:li:activity:{days}/"}
+treg_posts = lambda *rows: {"output": {"posts": list(rows)}, "raw": {"tool": "linkedin-profile-posts", "rows": list(rows)},
+                            "_treg": {"served_by": "crawl4ai.linkedin.user.posts", "outcome": "hit", "charged_micro": 0}}
+# a HarvestAPI body (harvestapi.linkedin.user.comments / .reactions): same item shape the Apify actors returned, no query echo
+harvest = lambda *rows: {"pagination": {"totalElements": len(rows), "totalPages": 1, "pageNumber": 1, "pageSize": 100},
+                         "elements": [{k: v for k, v in r.items() if k != "query"} for r in rows], "status": 200}
+OK = lambda body, cost=0.004: (body, 200, cost, "sf1_call")
+REFUSED = ({"detail": {"error": "route_max_cost_exceeded", "message": "no route within X-Treg-Route-Max-Cost"}}, 402, 0.0, "sf1_refused")
+NOT_SPONSORED = ({"detail": {"error": "sponsored_not_offered", "endpoint_id": "harvestapi.linkedin.user.comments",
+                             "message": "harvestapi.linkedin.user.comments is not a sponsored endpoint on this deployment."}}, 400, 0.0, "sf1_ns")
 
-    def dataset(self, id_):
-        return NS(list_items=lambda: NS(items=self.data[id_]))
+
+class FakeTreg:
+    """Stands in for treg_call: (endpoint, params, method, max_cost) -> (result, http_status, cost_usd, call_id).
+    `plan` maps kind -> that tuple, an Exception to raise, or a function of (params) returning the tuple."""
+    def __init__(self, plan):
+        self.plan, self.calls = plan, []
+
+    def __call__(self, ep, params, method, max_cost):
+        kind = next(k for k, v in SOURCES.items() if ep.split(":")[0] == v)
+        self.calls.append((kind, ep, params, method, max_cost))
+        got = self.plan[kind]
+        if isinstance(got, Exception):
+            raise got
+        return got(params) if callable(got) else got
 
 
 def grouped_for(u, posts=(), comments=(), reactions=()):
@@ -115,7 +122,7 @@ def test_newest_wins_regardless_of_item_order():
 def test_analyze_without_evidence_never_calls_typesafe():
     row = analyze("https://www.linkedin.com/in/jane", EMPTY, [], NOW, CFG, None, None)
     assert row["activity_status"] == "no_activity_observed" and row["success"] and not row["data_quality_warning"]
-    runs = [{"kind": k, "profiles": ["https://www.linkedin.com/in/jane"], "error": "x"} for k in ACTORS]
+    runs = [{"kind": k, "profiles": ["https://www.linkedin.com/in/jane"], "error": "x"} for k in SOURCES]
     failed = analyze("https://www.linkedin.com/in/jane", EMPTY, runs, NOW, CFG, None, None)
     assert failed["activity_status"] is None and not failed["success"] and failed["data_quality_warning"]
 
@@ -164,16 +171,22 @@ def test_repost_is_activity_but_not_an_authored_post():
 
 # ---------- MVP review reproductions ----------
 
-def test_failed_apify_run_is_unknown_not_no_activity(tmp_path):
-    client = FakeApify({"posts": ("FAILED", []), "comments": ("SUCCEEDED", []), "reactions": ("TIMED-OUT", [])})
+def test_refused_or_failed_treg_call_is_unknown_not_no_activity(tmp_path):
+    client = FakeTreg({"posts": REFUSED, "comments": OK(harvest()), "reactions": TimeoutError("treg CLI timed out")})
     url = "https://www.linkedin.com/in/jane"
     items, runs = fetch(client, [url], CFG, tmp_path / "raw", NOW)
-    assert [r["error"] is not None for r in runs] == [True, False, True] and runs[0]["run_id"] == "run-posts"
+    assert [r["error"] is not None for r in runs] == [True, False, True]
+    assert runs[0]["http_status"] == 402 and runs[0]["call_id"] == "sf1_refused" and "HTTP 402" in runs[0]["error"]
+    assert "TimeoutError" in runs[2]["error"] and runs[2]["cost_usd"] == 0.0
     m = json.loads((tmp_path / "raw" / "manifest.json").read_text())
-    assert m["profiles"] == [url] and len(m["runs"]) == 3 and m["config"]["fetch"]["max_posts"] == 5
-    assert m["runs"][1]["charged_events"] == {"post": 0}
+    assert m["profiles"] == [url] and m["calls"] == 3 and m["spent_usd"] == 0.004 and m["config"]["fetch"]["max_posts"] == 5
+    assert m["runs"][1]["endpoint"] == "harvestapi.linkedin.user.comments" and m["runs"][1]["max_cost_usd"] == 0.004
     row = analyze(url, EMPTY, runs, NOW, CFG, None, None)
-    assert row["success"] and row["status_code"] == 502 and row["activity_status"] is None and "FAILED" in row["error"]
+    assert row["success"] and row["status_code"] == 502 and row["activity_status"] is None and "HTTP 402" in row["error"]
+    # a provider body that is HTTP 200 but carries an error is a failure too
+    client = FakeTreg({"posts": OK({"output": None, "error": "upstream failed"}), "comments": OK(harvest()), "reactions": OK(harvest())})
+    _, runs = fetch(client, [url], CFG, tmp_path / "raw2", NOW)
+    assert "upstream failed" in runs[0]["error"]
 
 
 def test_malformed_timestamp_is_rejected_not_fatal():
@@ -219,7 +232,7 @@ def test_replay_never_reassigns_someone_elses_item():
 
 def test_from_raw_flags_profiles_the_cache_never_collected(tmp_path):
     jane, bob = "https://www.linkedin.com/in/jane", "https://www.linkedin.com/in/bob"
-    client = FakeApify({k: ("SUCCEEDED", []) for k in ACTORS})
+    client = FakeTreg({"posts": OK(treg_posts()), "comments": OK(harvest()), "reactions": OK(harvest())})
     fetch(client, [jane], CFG, tmp_path, NOW)
     items, runs = load_raw(tmp_path, [jane, bob])
     assert analyze(jane, EMPTY, runs, NOW, CFG, None, None)["activity_status"] == "no_activity_observed"
@@ -248,17 +261,22 @@ def test_fractional_ages_and_future_timestamps():
                                                                 "activity_confidence": "low"}, NOW)
 
 
-def test_dry_run_reports_estimate_and_authorized_caps_separately():
-    est = estimate_cost(1, CFG)
-    caps = sum(run_cap(1, k, CFG) for k in ACTORS)
-    assert round(sum(est.values()), 4) == 0.0375 and float(caps) == 0.20  # the reviewer's numbers
-    client = FakeApify({k: ("SUCCEEDED", []) for k in ACTORS})
-    import tempfile
-    from pathlib import Path
-    with tempfile.TemporaryDirectory() as d:
-        fetch(client, ["https://www.linkedin.com/in/jane"], CFG, Path(d), NOW)
-    assert sum(c[2] for c in client.calls) == caps  # fetch() authorizes exactly what --dry-run prints
-    assert all(c[1]["postedLimit"] == "month" for c in client.calls)  # every actor only fetches (bills) the window
+def test_dry_run_numbers_match_what_fetch_authorizes(tmp_path):
+    est, cap = estimate_cost(2, CFG), hard_cap(2, CFG)
+    assert round(sum(est.values()), 6) == 0.024 and cap == 0.024  # 2 profiles x 3 calls x $0.004: the ceiling IS the price
+    client = FakeTreg({"posts": OK(treg_posts()), "comments": OK(harvest()), "reactions": OK(harvest())})
+    fetch(client, ["https://www.linkedin.com/in/jane", "https://www.linkedin.com/in/bob"], CFG, tmp_path, NOW)
+    assert round(sum(c[4] for c in client.calls), 6) == cap  # every call carries X-Treg-Route-Max-Cost; their sum is the cap
+    assert len(client.calls) == 6
+    # free mode: posts only, :free ids, $0.001 ceiling, $0 estimate
+    assert endpoint("posts", free=True) == "treg.linkedin.user.posts:free" and endpoint("comments", free=True) == "harvestapi.linkedin.user.comments"
+    assert FREE_SOURCES == ("posts",) and call_ceiling("posts", CFG, free=True) == 0.001
+    assert estimate_cost(5, CFG, FREE_SOURCES, free=True) == {"posts": 0.0} and hard_cap(5, CFG, FREE_SOURCES, free=True) == 0.005
+    client = FakeTreg({"posts": OK(treg_posts(), cost=0.0)})
+    _, runs = fetch(client, ["https://www.linkedin.com/in/jane"], CFG, tmp_path / "free", NOW, FREE_SOURCES, free=True)
+    assert client.calls == [("posts", "treg.linkedin.user.posts:free", {"linkedin_handle": "jane", "limit": 5}, "POST", 0.001)]
+    assert [(r["kind"], r["error"]) for r in runs if r["error"]] == [("comments", "not fetched: source left out by --sources"),
+                                                                     ("reactions", "not fetched: source left out by --sources")]
     assert "in the last 30 days" in explain(dict.fromkeys(FIELDS), NOW, "month")
     assert "in the last 30 days" not in explain(dict.fromkeys(FIELDS), NOW, None)
 
@@ -282,61 +300,148 @@ def test_latest_activity_metadata_and_sample_caps():
     assert facts["most_recent_activity_url"] == "https://lnkd/p3" and facts["samples_at_cap"] == ""
 
 
-def test_succeeded_run_that_skipped_profiles_in_its_log_marks_them_failed(tmp_path):
-    jane, bob = "https://www.linkedin.com/in/jane", "https://www.linkedin.com/in/bob"
-    log = ('2026-09-22T03:19:26.053Z Fetching posts for {"targetUrl":"https://www.linkedin.com/in/bob"}...\n'
-           '2026-09-22T03:19:26.062Z Error scraping item#1 {"targetUrl":"https://www.linkedin.com/in/bob"}: "Too many queued requests (code_22)"\n'
-           '2026-09-22T03:19:26.062Z Scraped posts for {"targetUrl":"https://www.linkedin.com/in/bob"}. Posts found 0. Progress: 2/10\n')
-    client = FakeApify({"posts": ("SUCCEEDED", [post(1) | {"query": {"targetUrl": jane}}]),
-                        "comments": ("SUCCEEDED", []), "reactions": ("SUCCEEDED", [])}, logs={"posts": log})
-    items, runs = fetch(client, [jane, bob], CFG, tmp_path, NOW)
-    assert [c[1].get("targetUrls") for c in client.calls if c[0] == "posts"] == [[jane, bob], [bob]]  # one retry, bob only
-    skipped = [r for r in runs if r["error"]]
-    assert len(skipped) == 1 and skipped[0]["profiles"] == [bob] and "code_22" in skipped[0]["error"]
-    assert analyze(jane, {"posts": {"jane": items["posts"]}, "comments": {}, "reactions": {}}, runs, NOW, CFG, FakeTS(), None)["status_code"] == 200
-    b = analyze(bob, EMPTY, runs, NOW, CFG, None, None)
-    assert b["status_code"] == 502 and b["activity_status"] is None and "posts: actor errors" in b["error"]
+def test_routed_posts_map_to_the_compute_shape():
+    jane = "https://www.linkedin.com/in/jane"
+    own, theirs, marked, bad = rpost(2), rpost(3, author="someone-else"), rpost(4, kind="repost"), rpost(5) | {"posted_at": "soon"}
+    items = map_items("posts", treg_posts(own, theirs, marked, bad), jane)
+    assert items[0]["postedAt"] == {"timestamp": ms(2)} and items[0]["linkedinUrl"] == own["url"] and "repostedBy" not in items[0]
+    assert items[0]["query"] == {"targetUrl": jane} and items[0]["author"] == {"publicIdentifier": "jane"} and items[0]["text"] == "hello"
+    assert items[1]["repostedBy"] == {"publicIdentifier": "jane"} and items[1]["repostedAt"] == {"timestamp": ms(3)}  # someone else's post
+    assert items[2]["repostedBy"] == {"publicIdentifier": "jane"}  # provider says repost
+    assert items[3]["postedAt"] == {"timestamp": None}  # malformed date reaches compute as a rejected item, never raises
+    got, missed = attribute("posts", items, ["jane"])
+    assert len(got["jane"]) == 4 and missed == 0
+    facts, _ = build_evidence(items, [], [], NOW, WIN)
+    assert (facts["post_evidence_count"], facts["repost_evidence_count"], facts["rejected_evidence_count"]) == (1, 2, 1)
+    assert facts["most_recent_post_url"] == own["url"] and facts["last_activity_type"] == "post"
+    assert map_items("posts", {"output": {}}, jane) == [] and map_items("posts", {}, jane) == []
 
 
-def test_retry_or_metadata_failure_never_discards_the_first_runs_results(tmp_path):
-    jane, bob = "https://www.linkedin.com/in/jane", "https://www.linkedin.com/in/bob"
-    log = '2026-09-22T03:19:26.062Z Error scraping item#1 {"targetUrl":"https://www.linkedin.com/in/bob"}: "Too many queued requests (code_22)"\n'
-    janes = [post(1) | {"query": {"targetUrl": jane}}]
+def test_harvestapi_items_get_the_query_echo_attribute_relies_on():
+    jane = "https://www.linkedin.com/in/jane"
+    body = harvest(comment(1), comment(9))
+    assert "query" not in body["elements"][0]
+    items = map_items("comments", body, jane)
+    assert all(it["query"] == {"profile": jane} for it in items) and items[0]["createdAtTimestamp"] == ms(1)
+    got, missed = attribute("comments", items, ["jane"])
+    assert len(got["jane"]) == 2 and missed == 0
+    reacts = map_items("reactions", harvest(reaction(2)), jane)
+    assert reacts[0]["post"]["postedAt"]["timestamp"] == ms(2) and attribute("reactions", reacts, ["jane"])[1] == 0
 
-    class Flaky(FakeApify):  # first posts call succeeds, the retry raises
-        def actor(self, name):
-            inner = super().actor(name)
-            def call(**kw):
-                if kw["run_input"].get("targetUrls") == [bob]:
-                    raise TimeoutError("retry timed out")
-                return inner.call(**kw)
-            return NS(call=call)
 
-    client = Flaky({"posts": ("SUCCEEDED", janes), "comments": ("SUCCEEDED", []), "reactions": ("SUCCEEDED", [])}, logs={"posts": log})
-    items, runs = fetch(client, [jane, bob], CFG, tmp_path / "a", NOW)
-    assert items["posts"] == janes and [r["run_id"] for r in runs if r["kind"] == "posts"] == ["run-posts", "run-posts"]
-    err = [r for r in runs if r["error"]]
-    assert len(err) == 1 and err[0]["profiles"] == [bob] and "retry failed: TimeoutError" in err[0]["error"]
+def test_live_harvestapi_shape_2026_12_22():
+    """Field names and counts as treg served them on 2026-12-22 (5 profiles, 15 calls): a comment and a reaction
+    page in the live shape, including the reaction createdAt that now differs from the post date."""
+    jane = "https://www.linkedin.com/in/jane"
+    stamp = lambda days: {"timestamp": ms(days), "date": iso(days), "postedAgoShort": "1d", "postedAgoText": "1 day ago"}
+    live_comment = lambda days: {"id": "c", "linkedinUrl": f"https://lnkd/c{days}", "commentary": "x", "commentaryAttributes": [],
+                                 "createdAt": iso(days), "createdAtTimestamp": ms(days), "edited": False, "pinned": False,
+                                 "contributed": False, "engagement": {}, "postId": "p",
+                                 "actor": {"id": "1", "name": "Jane", "linkedinUrl": f"https://www.linkedin.com/in/jane", "type": "profile"},
+                                 "post": {"id": "p", "linkedinUrl": f"https://lnkd/cp{days}", "author": {}, "postedAt": stamp(days + 1)}}
+    live_reaction = lambda post_days, reacted_days: {"id": "r", "action": "Jane likes this", "linkedinUrl": f"https://lnkd/r{post_days}",
+                                                     "createdAt": iso(reacted_days), "createdAtTimestamp": ms(reacted_days), "postId": "p",
+                                                     "actor": {"id": "1", "linkedinUrl": "https://www.linkedin.com/in/jane", "picture": None},
+                                                     "post": {"id": "p", "linkedinUrl": f"https://lnkd/rp{post_days}", "author": {},
+                                                              "postedAt": stamp(post_days)}}
+    comments = trim("comments", map_items("comments", harvest(*(live_comment(d) for d in (40, 3, 1))), jane), 5, NOW, "month")
+    reactions = trim("reactions", map_items("reactions", harvest(*(live_reaction(d, d - 0.5) for d in range(1, 8))), jane), 5, NOW, "month")
+    assert [len(comments), len(reactions)] == [2, 5]  # one comment outside 30 days dropped; reactions capped at 5, newest first
+    assert attribute("comments", comments, ["jane"])[1] == 0 and attribute("reactions", reactions, ["jane"])[1] == 0
+    facts, evidence = build_evidence([], comments, reactions, NOW, caps={"posts": 5, "comments": 5, "reactions": 5})
+    assert facts["comment_evidence_count"] == 2 and facts["reaction_evidence_count"] == 5 and facts["rejected_evidence_count"] == 0
+    assert facts["most_recent_comment_url"] == "https://lnkd/c1" and facts["most_recent_activity_url"] == "https://lnkd/c1"
+    # reactions are dated by the post (lower bound), not by the newer createdAt the provider now sends
+    assert evidence[-5]["age_days_at_most"] == 1.0 and facts["days_since_last_activity"] == 1.0
 
-    class NoMeta(FakeApify):  # run record and log lookups fail; the scrape itself is fine
-        def run(self, id_):
-            raise TimeoutError("meta")
 
-    client = NoMeta({"posts": ("SUCCEEDED", janes), "comments": ("SUCCEEDED", []), "reactions": ("SUCCEEDED", [])})
-    items, runs = fetch(client, [jane, bob], CFG, tmp_path / "b", NOW)
-    assert items["posts"] == janes
-    main_ = [r for r in runs if r["error"] is None]
-    assert len(main_) == 3 and all(r["charges_final"] is False and r["charged_events"] is None and "TimeoutError" in r["charges_error"]
-                                   and "TimeoutError" in r["log_error"] and r["charges_observed_at"] for r in main_)
-    # without the log, a profile that returned nothing might have been skipped: it is unverified, not "no activity"
-    unverified = [r for r in runs if r["error"]]
-    assert [(r["kind"], r["profiles"]) for r in unverified] == [("posts", [bob]), ("comments", [jane, bob]), ("reactions", [jane, bob])]
-    assert all("collection unverified" in r["error"] for r in unverified)
-    grouped = {"posts": {"jane": janes, "bob": []}, "comments": {}, "reactions": {}}
-    b = analyze(bob, grouped, runs, NOW, CFG, None, None)
-    assert b["success"] is False and b["status_code"] == 502 and b["activity_status"] is None and b["data_quality_warning"]
-    j = analyze(jane, grouped, runs, NOW, CFG, FakeTS(), None)  # has posts: judged, but flagged with the unverified sources
-    assert j["activity_status"] == "active" and j["status_code"] == 502 and j["success"] and j["data_quality_warning"]
+def test_trim_keeps_the_newest_inside_the_window():
+    cs = [comment(40), comment(3), comment(9), comment(1), {"linkedinUrl": "x", "createdAt": "bad"}]
+    kept = trim("comments", cs, 2, NOW, "month")
+    assert [c["linkedinUrl"] for c in kept] == ["https://lnkd/c1", "https://lnkd/c3"]  # newest first, 40d dropped, undated last
+    assert len(trim("comments", cs, 10, NOW, "month")) == 4 and len(trim("comments", cs, 10, NOW, "")) == 5
+    assert len(trim("comments", cs, 10, NOW, None)) == 5
+    assert [r["post"]["linkedinUrl"] for r in trim("reactions", [reaction(50), reaction(5)], 5, NOW, "month")] == ["https://lnkd/rp5"]
+    client = FakeTreg({"posts": OK(treg_posts(rpost(40), rpost(2))), "comments": OK(harvest(*(comment(d) for d in (1, 2, 3, 4, 5, 6, 7)))),
+                       "reactions": OK(harvest())})
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as d:
+        items, runs = fetch(client, ["https://www.linkedin.com/in/jane"], CFG, Path(d), NOW)
+    assert len(items["posts"]) == 1 and len(items["comments"]) == 5  # window, then cap
+    assert [(r["items_returned"], r["items_kept"]) for r in runs] == [(2, 1), (7, 5), (0, 0)]
+    assert [c for c in client.calls if c[0] == "comments"][0][2] == {"profile": "https://www.linkedin.com/in/jane", "page": 1, "postedLimit": "month"}
+    assert [c for c in client.calls if c[0] == "reactions"][0][2:4] == ({"profile": "https://www.linkedin.com/in/jane", "page": 1}, "GET")
+
+
+def test_treg_call_parses_the_cli_envelope_and_retries_5xx(monkeypatch):
+    import subprocess
+    import activity_intel as ai
+
+    envelope = {"result": treg_posts(rpost(1)), "_treg": {"http_status": 200, "call_id": "sf1_abc", "charged_micro": 990}}
+    seen = []
+
+    def fake_run(args, **kw):
+        seen.append(args)
+        return NS(stdout=json.dumps(envelope), stderr="", returncode=0)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.delenv("TREG_API_KEY", raising=False)
+    result, status, cost, cid = treg_call("treg.linkedin.user.posts:free", {"linkedin_handle": "jane", "limit": 5}, "POST", 0.001)
+    assert (status, cost, cid) == (200, 0.00099, "sf1_abc") and result["output"]["posts"][0]["kind"] == "post"
+    assert seen[0][:4] == ["treg", "--json", "call", "treg.linkedin.user.posts:free"] and "X-Treg-Route-Max-Cost: 0.001" in seen[0]
+    assert "--data" in seen[0] and json.loads(seen[0][seen[0].index("--data") + 1]) == {"linkedin_handle": "jane", "limit": 5}
+    # GET endpoints pass params as -p k=v
+    treg_call("harvestapi.linkedin.user.comments", {"profile": "https://www.linkedin.com/in/jane", "page": 1}, "GET", 0.004)
+    assert seen[1][seen[1].index("-p") + 1] == "profile=https://www.linkedin.com/in/jane" and "--data" not in seen[1]
+    # the CLI exits 1 on a refusal but still prints the envelope: status and message come through, nothing raises
+    refused = {"result": NOT_SPONSORED[0], "_treg": {"http_status": 400, "call_id": "sf1_ns"}}
+    monkeypatch.setattr(subprocess, "run", lambda a, **kw: NS(stdout=json.dumps(refused), stderr="", returncode=1))
+    result, status, cost, cid = treg_call("harvestapi.linkedin.user.comments:free", {"profile": "x"}, "GET", 0.001)
+    assert status == 400 and cost == 0.0 and result["detail"]["error"] == "sponsored_not_offered"
+    assert ai._err(result, status).startswith("HTTP 400: sponsored_not_offered: harvestapi.linkedin.user.comments is not a sponsored")
+    # 5xx is retried twice, then reported as a status; non-JSON stdout is a transport error (status 0), also retried
+    answers = iter([({"detail": "busy"}, 503, 0.0, None), ({"detail": "busy"}, 503, 0.0, None), OK(harvest())])
+    monkeypatch.setattr(ai, "_cli", lambda *a: next(answers))
+    monkeypatch.setattr(ai.time, "sleep", lambda s: None)
+    assert treg_call("harvestapi.linkedin.user.comments", {}, "GET", 0.004)[1] == 200
+    monkeypatch.setattr(subprocess, "run", lambda a, **kw: NS(stdout="not json", stderr="treg: network down", returncode=1))
+    monkeypatch.undo()  # back to the real _cli, with subprocess.run still faked by the line above
+    monkeypatch.setattr(subprocess, "run", lambda a, **kw: NS(stdout="not json", stderr="treg: network down", returncode=1))
+    monkeypatch.setattr(ai.time, "sleep", lambda s: None)
+    monkeypatch.delenv("TREG_API_KEY", raising=False)
+    assert ai._cli("x", {}, "GET", 0.004, None) == ({"error": "treg: network down"}, 0, 0.0, None)
+    assert treg_call("harvestapi.linkedin.user.comments", {}, "GET", 0.004)[1] == 0
+
+
+def test_rest_path_sends_token_and_ceiling_and_reads_cost_header(monkeypatch):
+    import activity_intel as ai
+
+    class Resp:
+        status, headers = 200, {"x-treg-cost-micro": "4000", "x-treg-call-id": "sf1_rest"}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return json.dumps(harvest(comment(1))).encode()
+    seen = {}
+
+    def fake_open(req, timeout):
+        seen.update(url=req.full_url, method=req.get_method(), headers=dict(req.header_items()), data=req.data)
+        return Resp()
+    monkeypatch.setattr(ai.urllib.request, "urlopen", fake_open)
+    result, status, cost, cid = treg_call("harvestapi.linkedin.user.comments", {"profile": "https://www.linkedin.com/in/jane", "page": 1},
+                                          "GET", 0.004, token="t-secret")
+    assert (status, cost, cid) == (200, 0.004, "sf1_rest") and result["elements"][0]["createdAtTimestamp"] == ms(1)
+    assert seen["url"] == "https://treg.to/call/harvestapi.linkedin.user.comments?profile=https%3A%2F%2Fwww.linkedin.com%2Fin%2Fjane&page=1"
+    assert seen["method"] == "GET" and seen["data"] is None
+    assert seen["headers"]["X-treg-token"] == "t-secret" and seen["headers"]["X-treg-route-max-cost"] == "0.004"
+    treg_call("treg.linkedin.user.posts:free", {"linkedin_handle": "jane", "limit": 5}, "POST", 0.001, token="t-secret")
+    assert seen["method"] == "POST" and json.loads(seen["data"]) == {"linkedin_handle": "jane", "limit": 5} and seen["url"].endswith("posts:free")
+
+    class Err(ai.urllib.error.HTTPError):
+        def __init__(self): super().__init__("u", 402, "Payment Required", {"x-treg-cost-micro": "0"}, None)
+        def read(self): return json.dumps(REFUSED[0]).encode()
+    monkeypatch.setattr(ai.urllib.request, "urlopen", lambda req, timeout: (_ for _ in ()).throw(Err()))
+    result, status, cost, cid = treg_call("harvestapi.linkedin.user.comments", {"profile": "x"}, "GET", 0.004, token="t")
+    assert status == 402 and cost == 0.0 and "route_max_cost_exceeded" in ai._err(result, status)
 
 
 def test_non_ascii_vanity_slug_attributes_items():

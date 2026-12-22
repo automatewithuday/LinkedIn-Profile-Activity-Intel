@@ -1,6 +1,7 @@
-"""LinkedIn profile activity check: HarvestAPI (Apify) evidence -> code-computed facts -> TypeSafe judgments.
+"""LinkedIn profile activity check: treg evidence (posts, comments, reactions) -> code-computed facts -> TypeSafe judgments.
 
-uv run --env-file .env activity_intel.py leads.csv [--dry-run] [--limit N] [--from-raw out/raw/<run>]
+uv run --env-file .env activity_intel.py leads.csv [--dry-run] [--limit N] [--sources posts,comments] [--free]
+                                                   [--fetch-only] [--from-raw out/raw/<run>]
 """
 import argparse
 import csv
@@ -8,18 +9,23 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
+import time
 import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 from urllib.parse import unquote
 
-ACTORS = {
-    "posts": "harvestapi/linkedin-profile-posts",
-    "comments": "harvestapi/linkedin-profile-comments",
-    "reactions": "harvestapi/linkedin-profile-reactions",
+SOURCES = {  # evidence kind -> treg endpoint id (one call per profile per source)
+    "posts": "treg.linkedin.user.posts",  # routed: crawl4ai / HarvestAPI, daily free allowance with :free
+    "comments": "harvestapi.linkedin.user.comments",
+    "reactions": "harvestapi.linkedin.user.reactions",
 }
 # Fixed on purpose: output field names (active_30d, ..._count_30d) and the TypeSafe question text in
 # config.toml all say 30/90 days. Making these configurable would let code and model silently disagree.
@@ -88,7 +94,8 @@ def attribute(kind, items, usernames):
 def _ts(kind, it, now_ms=math.inf):
     """Evidence timestamp in ms, or None when missing, malformed or in the future (>1h: clock-skew tolerance).
     For reactions this is the post's date: a lower bound on when the reaction happened.
-    (Reaction items do carry createdAt, but live data shows it is a millisecond-exact copy of post.postedAt.)"""
+    (Reaction items also carry createdAt. In the Apify-era data it was a copy of post.postedAt; the 2026-12-22 treg sample
+    had it 0.02 to 5 days after the post. Using it would be a rule change, so the post date stays the evidence date.)"""
     try:
         if kind == "comments":
             t = it.get("createdAtTimestamp")
@@ -135,7 +142,7 @@ def build_evidence(posts, comments, reactions, now, windows=WINDOWS, caps=None):
         "days_since_last_activity": shown(newest, newest_kind == "reactions") if newest else None,  # reaction: upper bound
         "last_activity_type": newest_kind[:-1] if newest_kind else None,
         "most_recent_activity_url": _url(newest_kind, dated[newest_kind][0][1]) if newest_kind else None,
-        "samples_at_cap": ",".join(k for k in ACTORS if caps and fetched[k] >= caps[k]),
+        "samples_at_cap": ",".join(k for k in SOURCES if caps and fetched[k] >= caps[k]),
         "rejected_evidence_count": rejected,
         "recent_post_evidence_count_30d": sum(within(t, r30) for t, _ in dated["posts"]),
         "recent_repost_evidence_count_30d": sum(within(t, r30) for t, _ in dated["reposts"]),
@@ -166,108 +173,180 @@ def build_evidence(posts, comments, reactions, now, windows=WINDOWS, caps=None):
     return facts, evidence
 
 
-# ---------- fetch ----------
+# ---------- fetch (treg) ----------
 
-def estimate_cost(n, cfg):
-    f, p = cfg["fetch"], cfg["prices_usd_per_1000"]
-    per = {"posts": f["max_posts"] * p["posts"], "comments": f["max_comments"] * p["comments"],
-           "reactions": f["max_reactions"] * p["reactions"]}
-    return {k: n * v / 1000 for k, v in per.items()}
+TREG_URL = "https://treg.to/call/"
+FREE_SOURCES = ("posts",)  # treg sponsors a daily free allowance (200 calls/day) on the routed posts endpoint only
+POSTED_LIMIT_DAYS = {"24h": 1, "week": 7, "month": 30}
 
 
-def run_cap(n, kind, cfg):
-    """Hard max_total_charge_usd for one actor run over n profiles: estimate + 25% + $0.05 headroom."""
-    return Decimal(str(round(estimate_cost(n, cfg)[kind] * 1.25 + 0.05, 2)))
+def endpoint(kind, free=False):
+    return SOURCES[kind] + (":free" if free and kind in FREE_SOURCES else "")
 
 
-def chunks(urls, cfg):
-    cs = cfg["fetch"]["chunk_size"]
-    return [urls[i:i + cs] for i in range(0, len(urls), cs)]
+def estimate_cost(n, cfg, sources=tuple(SOURCES), free=False):
+    """Listed treg price per call x one call per profile per source. Posts may route cheaper ($0.00099 via crawl4ai)."""
+    p = cfg["prices_usd_per_call"]
+    return {k: (0.0 if free and k in FREE_SOURCES else n * p[k]) for k in sources}
 
 
-def fetch(client, urls, cfg, raw_dir, now):
-    """Run the 3 actors per chunk of profiles. Returns ({kind: [items]}, runs).
-    runs = [{kind, profiles, run_id, status, charged_events, usage_usd, charges_final, error, ...}] — one per actor run;
-    error set = those profiles lack that source. Charge fields are observed at run end and lag; charges_final is always False."""
-    f = cfg["fetch"]
-    items, runs = {k: [] for k in ACTORS}, []
+def call_ceiling(kind, cfg, free=False):
+    """X-Treg-Route-Max-Cost for one call: the listed price (treg refuses, without charging, a route that would cost more).
+    $0.001 in free mode, so a spent allowance can never fall through to a paid route."""
+    return 0.001 if free else cfg["prices_usd_per_call"][kind]
 
-    def run(kind, chunk, retry=True):
-        inp = ({"targetUrls": chunk, "maxPosts": f["max_posts"], "includeReposts": f["include_reposts"],
-                "includeQuotePosts": f["include_quote_posts"]} if kind == "posts"
-               else {"profiles": chunk, "maxItems": f[f"max_{kind}"]})
-        if f.get("posted_limit"):  # HarvestAPI bills per item returned: an empty window is nearly free
-            inp["postedLimit"] = f["posted_limit"]
-        r = client.actor(ACTORS[kind]).call(run_input=inp, max_total_charge_usd=run_cap(len(chunk), kind, cfg), logger=None)
-        if r.status != "SUCCEEDED":  # call() returns FAILED / TIMED-OUT / ABORTED runs too, with empty or partial datasets
-            return [{"kind": kind, "profiles": chunk, "run_id": r.id, "status": r.status,
-                     "error": f"run {r.id} {r.status}: {r.status_message}"}], []
-        items = client.dataset(r.default_dataset_id).list_items().items  # the scrape itself; everything below is best-effort
-        entry = {"kind": kind, "profiles": chunk, "run_id": r.id, "status": r.status, "error": None,
-                 "charges_final": False, "charges_observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-        try:  # charge counters lag the run end (often by minutes): recorded as observed, never final; Console has the truth
-            final = client.run(r.id).get()
-            entry |= {"charged_events": final.charged_event_counts, "usage_usd": final.usage_total_usd}
-        except Exception as e:
-            entry |= {"charged_events": None, "usage_usd": None, "charges_error": f"{type(e).__name__}: {e}"}
-        # A SUCCEEDED run can still silently skip profiles (live: upstream "Too many queued requests (code_22)" gave 0 posts
-        # for 3-4 of 10 profiles). The only trace is the actor log, so scan it per profile.
-        # ponytail: HarvestAPI log-format heuristic; replace if the actor ever reports per-profile errors in the dataset.
+
+def hard_cap(n, cfg, sources=tuple(SOURCES), free=False):
+    """The most treg can charge for the run: every call carries its ceiling, so the cap is their sum."""
+    return round(n * sum(call_ceiling(k, cfg, free) for k in sources), 6)
+
+
+def treg_call(endpoint_id, params, method, max_cost_usd, token=None):
+    """One treg call. REST (X-Treg-Token) when TREG_API_KEY is set, else the logged-in `treg` CLI.
+    -> (result, http_status, cost_usd, call_id). HTTP errors come back as a status, never as an exception;
+    429 / 5xx / transport failures are retried twice."""
+    token = token or os.environ.get("TREG_API_KEY")
+    for attempt in range(3):
+        result, status, cost, cid = (_rest if token else _cli)(endpoint_id, params, method, max_cost_usd, token)
+        if status not in (0, 429) and status < 500:
+            return result, status, cost, cid
+        time.sleep(2 ** attempt)
+    return result, status, cost, cid
+
+
+def _cli(endpoint_id, params, method, max_cost, _token):
+    args = ["treg", "--json", "call", endpoint_id, "--method", method, "-H", f"X-Treg-Route-Max-Cost: {max_cost}"]
+    args += ["--data", json.dumps(params)] if method == "POST" else [x for k, v in params.items() for x in ("-p", f"{k}={v}")]
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=180)
+        out = json.loads(p.stdout)
+    except subprocess.TimeoutExpired:
+        return {"error": "treg CLI timed out"}, 0, 0.0, None
+    except ValueError:
+        return {"error": (p.stderr or p.stdout).strip()[-300:]}, 0, 0.0, None
+    t = out.get("_treg") or {}  # the CLI envelope: {"result": <body>, "_treg": {http_status, call_id, charged_micro}}
+    return out.get("result"), t.get("http_status", 0), (t.get("charged_micro") or 0) / 1e6, t.get("call_id")
+
+
+def _rest(endpoint_id, params, method, max_cost, token):
+    url = TREG_URL + endpoint_id + ("?" + urllib.parse.urlencode(params) if method == "GET" else "")
+    headers = {"X-Treg-Token": token, "Content-Type": "application/json", "X-Treg-Route-Max-Cost": str(max_cost)}
+    req = urllib.request.Request(url, data=json.dumps(params).encode() if method == "POST" else None, method=method, headers=headers)
+    micro = lambda h: int((h or {}).get("x-treg-cost-micro") or 0) / 1e6
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            return json.loads(r.read().decode() or "null"), r.status, micro(r.headers), r.headers.get("x-treg-call-id")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
         try:
-            log = client.run(r.id).log().get() or ""
-        except Exception as e:  # without the log, a profile with zero items cannot be told apart from a skipped one
-            entry["log_error"] = f"{type(e).__name__}: {e}"
-            got = {username(json.dumps(it.get("query"), ensure_ascii=False)) for it in items}
-            empty = [p for p in chunk if username(p) not in got]
-            unverified = [{"kind": kind, "profiles": empty, "run_id": r.id, "status": r.status,
-                           "error": f"collection unverified: no {kind} returned and the run log was unavailable ({entry['log_error']})"}]
-            return [entry] + (unverified if empty else []), items
-        skipped = {u: msg for target, msg in re.findall(r'Error scraping item#\d+ (\{.*?\}): "?(.*?)"?$', log, re.M)
-                   if (u := username(target))}
-        if not skipped:
-            return [entry], items
-        urls_ = [p for p in chunk if username(p) in skipped]
-        items = [it for it in items if username(json.dumps(it.get("query"), ensure_ascii=False)) not in skipped]  # keep only complete profiles
-        why = f"actor errors for {len(urls_)} profiles: {'; '.join(sorted(set(skipped.values())))}"
-        if retry:  # skipped profiles returned nothing, so were not charged: one retry costs what the first try should have
-            print(f"[fetch] {kind}: actor skipped {len(urls_)} profiles, retrying once", file=sys.stderr)
-            try:
-                more_entries, more_items = run(kind, urls_, retry=False)
-                return [entry] + more_entries, items + more_items
-            except Exception as e:  # a failed retry must not undo the first run's results
-                why = f"{why}; retry failed: {type(e).__name__}: {e}"
-        return [entry, {"kind": kind, "profiles": urls_, "run_id": r.id, "status": r.status, "error": why}], items
+            result = json.loads(body)
+        except ValueError:
+            result = {"error": body[:300]}
+        return result, e.code, micro(e.headers), (e.headers or {}).get("x-treg-call-id")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return {"error": f"{type(e).__name__}: {e}"}, 0, 0.0, None
 
-    with ThreadPoolExecutor(3) as ex:
-        for chunk in chunks(urls, cfg):
-            futs = {k: ex.submit(run, k, chunk) for k in ACTORS}
-            for k, fut in futs.items():
-                try:
-                    entries, got = fut.result()
-                except Exception as e:  # one actor failing must not lose the other two
-                    entries, got = [{"kind": k, "profiles": chunk, "error": f"{type(e).__name__}: {e}"}], []
-                runs += entries
-                items[k] += got
-                for e in entries:
-                    if e["error"]:
-                        print(f"[fetch] {k} failed for {len(e['profiles'])} profiles: {e['error']}", file=sys.stderr)
+
+def _err(result, status):
+    """Short message from a treg or provider error body ({"detail": {"error", "message"}} or {"error": ...})."""
+    d = result.get("detail") if isinstance(result, dict) else None
+    if isinstance(d, dict):
+        msg = ": ".join(str(x) for x in (d.get("error"), d.get("message")) if x)
+    else:
+        msg = d or (result.get("error") if isinstance(result, dict) else None)
+    return f"HTTP {status}: {msg or json.dumps(result, default=str)[:200]}"
+
+
+def _ms(iso):
+    try:
+        return int(datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return None  # compute rejects the item as undated and counts it
+
+
+def map_items(kind, result, url):
+    """Provider rows -> the item shape compute expects (HarvestAPI's, which the Apify actors also returned).
+    Every item gets the `query` echo the actors had, so attribute() keeps matching on it."""
+    u = username(url)
+    if kind != "posts":  # harvestapi.linkedin.user.comments / .reactions: native shape, same as the actors' items
+        return [dict(e) | {"query": {"profile": url}} for e in result.get("elements") or []]
+    out = []  # treg.linkedin.user.posts: normalised rows {kind, url, posted_at, author_url, text, likes, ...}
+    for p in (result.get("output") or {}).get("posts") or []:
+        author = username(p.get("author_url"))
+        it = dict(p) | {"query": {"targetUrl": url}, "linkedinUrl": p.get("url"),
+                        "postedAt": {"timestamp": _ms(p.get("posted_at"))}, "author": {"publicIdentifier": author}}
+        if p.get("kind") == "repost" or (author is not None and author != u):  # someone else's post on their feed
+            it |= {"repostedBy": {"publicIdentifier": u}, "repostedAt": it["postedAt"]}
+        out.append(it)
+    return out
+
+
+def trim(kind, items, cap, now, posted_limit=None):
+    """Newest `cap` items inside the posted_limit window. treg bills per call, so this is about what the sample means
+    (the statuses and the explain text assume the window), not about cost. Undated items sort last."""
+    now_ms = now.timestamp() * 1000
+    stamped = [(_ts(kind, it, now_ms), it) for it in items]
+    if days := POSTED_LIMIT_DAYS.get(posted_limit or ""):
+        stamped = [(t, it) for t, it in stamped if t is None or now_ms - t <= days * DAY_MS]
+    stamped.sort(key=lambda p: -p[0] if p[0] is not None else math.inf)
+    return [it for _, it in stamped[:cap]]
+
+
+def fetch(call, urls, cfg, raw_dir, now, sources=tuple(SOURCES), free=False):
+    """One treg call per profile per source, 5 in parallel (HarvestAPI's concurrency limit). Returns ({kind: [items]}, runs).
+    runs = [{kind, profiles: [url], endpoint, max_cost_usd, call_id, http_status, cost_usd, items_returned, items_kept, error}], one per call.
+    error set = that profile lacks that source: unknown, never "no activity". cost_usd is what treg reported charging."""
+    f = cfg["fetch"]
+
+    def one(kind, url):
+        ep, ceiling = endpoint(kind, free), call_ceiling(kind, cfg, free)
+        if kind == "posts":
+            params, method = {"linkedin_handle": username(url), "limit": f["max_posts"]}, "POST"
+        else:
+            params, method = {"profile": url, "page": 1}, "GET"
+            if kind == "comments" and f.get("posted_limit"):  # the one endpoint that filters upstream; trim() does the rest
+                params["postedLimit"] = f["posted_limit"]
+        entry = {"kind": kind, "profiles": [url], "endpoint": ep, "max_cost_usd": ceiling, "call_id": None,
+                 "http_status": 0, "cost_usd": 0.0}
+        try:
+            result, status, cost, cid = call(ep, params, method, ceiling)
+        except Exception as e:  # one call failing must not lose the rest
+            return entry | {"error": f"{type(e).__name__}: {e}"}, []
+        entry |= {"call_id": cid, "http_status": status, "cost_usd": cost}
+        if status != 200 or not isinstance(result, dict) or result.get("error"):
+            return entry | {"error": _err(result, status)}, []
+        got = map_items(kind, result, url)
+        kept = trim(kind, got, f[f"max_{kind}"], now, f.get("posted_limit"))
+        return entry | {"error": None, "items_returned": len(got), "items_kept": len(kept)}, kept  # 0 returned vs 0 in window
+
+    items, runs = {k: [] for k in SOURCES}, []
+    with ThreadPoolExecutor(5) as ex:
+        for entry, got in ex.map(lambda ku: one(*ku), [(k, u) for u in urls for k in sources]):
+            runs.append(entry)
+            items[entry["kind"]] += got
+            if entry["error"]:
+                print(f"[fetch] {entry['kind']} failed for {username(entry['profiles'][0])}: {entry['error']}", file=sys.stderr)
+    runs += [{"kind": k, "profiles": list(urls), "endpoint": None, "error": "not fetched: source left out by --sources"}
+             for k in SOURCES if k not in sources]
     raw_dir.mkdir(parents=True, exist_ok=True)
     for k, v in items.items():
         (raw_dir / f"{k}.json").write_text(json.dumps(v, default=str))
-    manifest = {"profiles": urls, "collected_at": now.isoformat(timespec="seconds"), "config": cfg, "runs": runs}
+    manifest = {"profiles": urls, "collected_at": now.isoformat(timespec="seconds"), "config": cfg, "sources": list(sources),
+                "free": free, "calls": sum(r["endpoint"] is not None for r in runs),
+                "spent_usd": round(sum(r.get("cost_usd") or 0 for r in runs), 6), "runs": runs}
     (raw_dir / "manifest.json").write_text(json.dumps(manifest, indent=1, default=str))
     return items, runs
 
 
 def load_raw(raw, urls):
-    """Cached actor output for --from-raw. Profiles missing from the cache's manifest come back as failed runs."""
-    items = {k: json.loads((raw / f"{k}.json").read_text()) for k in ACTORS}
+    """Cached treg output for --from-raw. Profiles missing from the cache's manifest come back as failed runs."""
+    items = {k: json.loads((raw / f"{k}.json").read_text()) for k in SOURCES}
     if (raw / "manifest.json").exists():
         m = json.loads((raw / "manifest.json").read_text())
         collected = set(map(username, m["profiles"]))
         missing = [u for u in urls if username(u) not in collected]
         runs = m["runs"] + [{"kind": k, "profiles": missing, "error": "not collected in this raw cache"}
-                            for k in ACTORS if missing]
+                            for k in SOURCES if missing]
     else:  # cache from before manifests existed: coverage cannot be checked
         print("[from-raw] no manifest.json: cannot verify which profiles this cache covers", file=sys.stderr)
         old = json.loads((raw / "errors.json").read_text()) if (raw / "errors.json").exists() else {}
@@ -359,12 +438,12 @@ def analyze(url, grouped, runs, now, cfg, ts, questions):
 
 def _analyze(row, u, grouped, runs, now, cfg, ts, questions):
     failed = {r["kind"]: r["error"] for r in runs if r.get("error") and u in map(username, r["profiles"])}
-    caps = {k: cfg["fetch"][f"max_{k}"] for k in ACTORS}
-    facts, evidence = build_evidence(*(grouped[k].get(u, []) for k in ACTORS), now, caps=caps)
+    caps = {k: cfg["fetch"][f"max_{k}"] for k in SOURCES}
+    facts, evidence = build_evidence(*(grouped[k].get(u, []) for k in SOURCES), now, caps=caps)
     row |= {k: v for k, v in facts.items() if k in FIELDS}
     row["data_quality_warning"] = bool(failed) or facts["rejected_evidence_count"] > 0
     if failed:
-        row |= {"success": len(failed) < len(ACTORS), "status_code": 502,
+        row |= {"success": len(failed) < len(SOURCES), "status_code": 502,
                 "error": "; ".join(f"{k}: {v}" for k, v in failed.items())}
     if not evidence and failed:  # a failed fetch is "unknown", not "no activity"
         return row
@@ -388,25 +467,30 @@ def main():
     ap.add_argument("--config", default="config.toml")
     ap.add_argument("--out", default="out")
     ap.add_argument("--limit", type=int)
-    ap.add_argument("--dry-run", action="store_true", help="print profile count + Apify cost estimate and hard cap, then exit")
-    ap.add_argument("--from-raw", help="re-judge cached actor output from out/raw/<run> without calling Apify")
+    ap.add_argument("--dry-run", action="store_true", help="print profile count, treg cost estimate and hard cap, then exit")
+    ap.add_argument("--sources", default=",".join(SOURCES), help="comma list of posts,comments,reactions to fetch (default all)")
+    ap.add_argument("--free", action="store_true", help="use treg's daily free allowance: posts only, :free ids, $0.001 ceiling")
+    ap.add_argument("--fetch-only", action="store_true", help="fetch and save raw data, skip TypeSafe (judge later with --from-raw)")
+    ap.add_argument("--from-raw", help="re-judge cached treg output from out/raw/<run> without calling treg")
     a = ap.parse_args()
 
     cfg = tomllib.loads(Path(a.config).read_text())
     urls = load_urls(a.input)[:a.limit]
     if not urls:
         sys.exit("no LinkedIn /in/ URLs found in input")
+    sources = tuple(FREE_SOURCES) if a.free else tuple(s for s in SOURCES if s in a.sources.split(","))
+    if not sources:
+        sys.exit(f"--sources must name at least one of {', '.join(SOURCES)}")
     if not a.from_raw:
-        est = estimate_cost(len(urls), cfg)
-        cap = sum(run_cap(len(c), k, cfg) for c in chunks(urls, cfg) for k in ACTORS)
-        print(f"{len(urls)} profiles | est. Apify ${sum(est.values()):.2f} "
-              f"({', '.join(f'{k} ${v:.2f}' for k, v in est.items())}) | hard cap ${cap:.2f} (sum of per-run spend caps; "
-              f"a one-off retry of profiles the actor skipped can add at most the same again)",
+        est, cap = estimate_cost(len(urls), cfg, sources, a.free), hard_cap(len(urls), cfg, sources, a.free)
+        print(f"{len(urls)} profiles x {len(sources)} sources = {len(urls) * len(sources)} treg calls | "
+              f"est. ${sum(est.values()):.4f} ({', '.join(f'{k} ${v:.4f}' for k, v in est.items())}) | hard cap ${cap:.4f} "
+              f"(every call carries X-Treg-Route-Max-Cost; treg refuses, without charging, a call that would cost more)",
               file=sys.stderr)
     if a.dry_run:
         return
-    if not os.environ.get("TYPESAFE_API_KEY"):
-        sys.exit("TYPESAFE_API_KEY not set (put it in .env and run with: uv run --env-file .env ...)")
+    if not a.fetch_only and not os.environ.get("TYPESAFE_API_KEY"):
+        sys.exit("TYPESAFE_API_KEY not set (put it in .env and run with: uv run --env-file .env ...), or pass --fetch-only")
 
     now = datetime.now(timezone.utc)
     run_id = now.strftime("%Y%m%d-%H%M%S")
@@ -414,15 +498,18 @@ def main():
     if a.from_raw:
         items, runs = load_raw(Path(a.from_raw), urls)
     else:
-        token = os.environ.get("APIFY_TOKEN") or os.environ.get("APIFY_API_TOKEN")
-        if not token:
-            sys.exit("APIFY_TOKEN not set (put it in .env and run with: uv run --env-file .env ...)")
-        from apify_client import ApifyClient
-        items, runs = fetch(ApifyClient(token), urls, cfg, out / "raw" / run_id, now)
+        if not os.environ.get("TREG_API_KEY") and not shutil.which("treg"):
+            sys.exit("TREG_API_KEY not set and no `treg` CLI on PATH (put the key in .env, or install the CLI and `treg login`)")
+        items, runs = fetch(treg_call, urls, cfg, out / "raw" / run_id, now, sources, a.free)
+        calls = [r for r in runs if r.get("endpoint")]
+        print(f"[fetch] {len(calls)} treg calls, {sum(bool(r['error']) for r in calls)} failed, "
+              f"treg charged ${sum(r['cost_usd'] for r in calls):.6f} | raw + manifest in {out / 'raw' / run_id}", file=sys.stderr)
+        if a.fetch_only:
+            return
 
     users = [username(u) for u in urls]
     grouped = {}
-    for k in ACTORS:
+    for k in SOURCES:
         grouped[k], missed = attribute(k, items[k], users)
         if missed:
             print(f"[attribute] {missed}/{len(items[k])} {k} items matched no input profile", file=sys.stderr)
