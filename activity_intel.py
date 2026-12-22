@@ -41,6 +41,7 @@ FIELDS = [
     "recent_activity_evidence_at", "most_recent_exact_activity_at",
     "most_recent_observed_authored_post_at", "most_recent_observed_authored_comment_at",
     "post_evidence_count", "repost_evidence_count", "comment_evidence_count", "reaction_evidence_count",
+    "reaction_exact_dated_count", "reaction_lower_bound_count",
     "recent_post_evidence_count_30d", "recent_repost_evidence_count_30d", "recent_comment_evidence_count_30d",
     "recent_reaction_evidence_count_7d", "recent_reaction_evidence_count_30d",
     "recent_reaction_evidence_count_90d",
@@ -91,23 +92,38 @@ def attribute(kind, items, usernames):
     return out, missed
 
 
-def _ts(kind, it, now_ms=math.inf):
-    """Evidence timestamp in ms, or None when missing, malformed or in the future (>1h: clock-skew tolerance).
-    For reactions this is the post's date: a lower bound on when the reaction happened.
-    (Reaction items also carry createdAt. In the Apify-era data it was a copy of post.postedAt; the 2026-12-22 treg sample
-    had it 0.02 to 5 days after the post. Using it would be a rule change, so the post date stays the evidence date.)"""
+def _ms_of(t, iso=None):
+    """ms from a numeric timestamp, else from an ISO string; None when neither parses."""
     try:
-        if kind == "comments":
-            t = it.get("createdAtTimestamp")
-            if t is None and it.get("createdAt"):
-                t = datetime.fromisoformat(str(it["createdAt"]).replace("Z", "+00:00")).timestamp() * 1000
-        else:
-            src = it.get("post") or {} if kind == "reactions" else it
-            t = (src.get("postedAt") or {}).get("timestamp")
-        t = float(t)
+        if t is None and iso:
+            t = datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp() * 1000
+        return float(t)
     except (TypeError, ValueError):
         return None
-    return t if t <= now_ms + 3_600_000 else None
+
+
+def reacted_at(it, now_ms=math.inf):
+    """(evidence ms, exact) for a reaction. Since 2026-12-22 HarvestAPI through treg sends a real reaction time
+    (createdAtTimestamp / createdAt); it is the exact date when it is strictly later than the post's date and not in the
+    future. Otherwise (missing, malformed, or a copy of the post date as in the Apify-era data) the post date stands as a
+    lower bound: a reaction cannot be older than the post it is on."""
+    post = _ms_of(((it.get("post") or {}).get("postedAt") or {}).get("timestamp"))
+    own = _ms_of(it.get("createdAtTimestamp"), it.get("createdAt"))
+    if post is not None and own is not None and post < own <= now_ms + 3_600_000:
+        return own, True
+    return post, False
+
+
+def _ts(kind, it, now_ms=math.inf):
+    """Evidence timestamp in ms, or None when missing, malformed or in the future (>1h: clock-skew tolerance).
+    Reactions: see reacted_at (exact reaction time when the provider gives one, else the post date as a lower bound)."""
+    if kind == "comments":
+        t = _ms_of(it.get("createdAtTimestamp"), it.get("createdAt"))
+    elif kind == "reactions":
+        t, _ = reacted_at(it, now_ms)
+    else:
+        t = _ms_of((it.get("postedAt") or {}).get("timestamp"))
+    return t if t is not None and t <= now_ms + 3_600_000 else None
 
 
 def _url(kind, it):
@@ -135,11 +151,14 @@ def build_evidence(posts, comments, reactions, now, windows=WINDOWS, caps=None):
     latest = {k: (v[0][0] if v else None) for k, v in dated.items()}
     newest = max((t for t in latest.values() if t), default=None)
     newest_kind = next((k for k in dated if newest and latest[k] == newest), None)
-    exact = max((latest[k] for k in ("posts", "reposts", "comments") if latest[k]), default=None)
+    # a reaction with a provider-supplied time later than its post is exactly dated; the rest are post-date lower bounds
+    rx = [(t, it, reacted_at(it, now_ms)[1]) for t, it in dated["reactions"]]
+    exact = max([latest[k] for k in ("posts", "reposts", "comments") if latest[k]] + [t for t, _, e in rx if e], default=None)
+    newest_is_bound = newest_kind == "reactions" and not rx[0][2]
     r7, r30, r90 = windows["recent"], windows["active"], windows["stale"]
 
     facts = {
-        "days_since_last_activity": shown(newest, newest_kind == "reactions") if newest else None,  # reaction: upper bound
+        "days_since_last_activity": shown(newest, newest_is_bound) if newest else None,  # lower-bound reaction: round up
         "last_activity_type": newest_kind[:-1] if newest_kind else None,
         "most_recent_activity_url": _url(newest_kind, dated[newest_kind][0][1]) if newest_kind else None,
         "samples_at_cap": ",".join(k for k in SOURCES if caps and fetched[k] >= caps[k]),
@@ -151,13 +170,15 @@ def build_evidence(posts, comments, reactions, now, windows=WINDOWS, caps=None):
         "active_30d": within(newest, r30),
         "active_90d": within(newest, r90),
         "recent_activity_evidence_at": _iso(newest),
-        "most_recent_exact_activity_at": _iso(exact),  # newest post/repost/comment: exactly dated, unlike reactions
+        "most_recent_exact_activity_at": _iso(exact),  # newest post/repost/comment/exactly dated reaction
         "most_recent_observed_authored_post_at": _iso(latest["posts"]),
         "most_recent_observed_authored_comment_at": _iso(latest["comments"]),
         "post_evidence_count": len(dated["posts"]),
         "repost_evidence_count": len(dated["reposts"]),
         "comment_evidence_count": len(dated["comments"]),
         "reaction_evidence_count": len(dated["reactions"]),
+        "reaction_exact_dated_count": sum(e for _, _, e in rx),
+        "reaction_lower_bound_count": sum(not e for _, _, e in rx),
         "most_recent_post_url": dated["posts"][0][1].get("linkedinUrl") if dated["posts"] else None,
         "most_recent_comment_url": dated["comments"][0][1].get("linkedinUrl") if dated["comments"] else None,
     }
@@ -169,7 +190,7 @@ def build_evidence(posts, comments, reactions, now, windows=WINDOWS, caps=None):
     evidence = [{"type": "post", "age_days": age(t)} for t, _ in dated["posts"]]
     evidence += [{"type": "repost", "age_days": age(t)} for t, _ in dated["reposts"]]
     evidence += [{"type": "comment", "age_days": age(t)} for t, _ in dated["comments"]]
-    evidence += [{"type": "reaction", "age_days_at_most": age(t)} for t, _ in dated["reactions"]]
+    evidence += [{"type": "reaction", "age_days" if e else "age_days_at_most": age(t)} for t, _, e in rx]
     return facts, evidence
 
 
@@ -406,7 +427,9 @@ def explain(row, now, posted_limit=None):
         return (f"No public posts, comments or reactions were observed{window}, so there is no sign this person "
                 f"{'has used LinkedIn recently' if posted_limit else 'uses LinkedIn'}.")
     when = "today" if n < 1 else f"{n:.0f}d ago"
-    last = (f"a reaction on a post from {when} (so the reaction is at most {math.ceil(n) or 1}d old)" if kind == "reaction"
+    # a reaction dated by its post (no usable reaction time) never equals the newest exact date; one with a real time does
+    bound = kind == "reaction" and row["most_recent_exact_activity_at"] != row["recent_activity_evidence_at"]
+    last = (f"a reaction on a post from {when} (so the reaction is at most {math.ceil(n) or 1}d old)" if bound
             else f"a {kind} {when}")
     posts, reposts, comments, reacts = (row["recent_post_evidence_count_30d"], row["recent_repost_evidence_count_30d"],
                                         row["recent_comment_evidence_count_30d"], row["recent_reaction_evidence_count_30d"])
@@ -421,7 +444,7 @@ def explain(row, now, posted_limit=None):
         ago = f"last own post {(now - datetime.fromisoformat(own)).days}d ago" if own else "no own posts observed"
         parts.append(f"Engages with others' content rather than posting ({ago}).")
     parts.append(f"Activity level {row['activity_level']}; evidence confidence {row['activity_confidence']}"
-                 + (" (reaction dates are lower bounds)." if kind == "reaction" else "."))
+                 + (" (the reaction date is a lower bound)." if bound else "."))
     return " ".join(parts)
 
 
@@ -457,7 +480,7 @@ def _analyze(row, u, grouped, runs, now, cfg, ts, questions):
         return row | {"success": False, "status_code": 502, "data_quality_warning": True,
                       "error": "; ".join(filter(None, [row["error"], f"typesafe: {type(e).__name__}: {e}"]))}
     if facts["most_recent_exact_activity_at"] is None and row["activity_confidence"] == "high":
-        row["activity_confidence"] = "medium"  # reaction-only evidence has no exact dates: documented ceiling
+        row["activity_confidence"] = "medium"  # only reactions dated by their post, no exact date at all: documented ceiling
     return row | {"outreach_reason": explain(row, now, cfg["fetch"].get("posted_limit"))}
 
 

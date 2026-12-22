@@ -131,15 +131,15 @@ One row per input profile, in both CSV and JSONL. The important columns first:
 
 | Column | Meaning |
 |---|---|
-| `days_since_last_activity` | Days since the newest evidence of any kind, with one decimal (`0.4` = about ten hours ago). For a reaction this is an upper bound. |
+| `days_since_last_activity` | Days since the newest evidence of any kind, with one decimal (`0.4` = about ten hours ago). Exact for posts, reposts, comments and reactions that came with a real reaction time; an upper bound (rounded up) for a reaction dated by its post. |
 | `last_activity_type` | `post`, `repost`, `comment` or `reaction`. |
 | `most_recent_activity_url` | Link to that newest item (for a reaction: the post they reacted to). |
 | `activity_status` | `active` (something within 30 days), `stale` (31–90 days), `inactive` (older than 90 days), `no_activity_observed` (nothing found in the fetched window: with the default `posted_limit = "month"` that means nothing in 30 days, and `stale` / `inactive` do not occur). |
 | `activity_level` | `minimal` / `low` / `moderate` / `high`. |
-| `activity_confidence` | `low` / `medium` / `high`: how well the evidence pins down the timing. Reaction-only profiles get at most `medium`, because reactions have no exact date. |
+| `activity_confidence` | `low` / `medium` / `high`: how well the evidence pins down the timing. A profile whose only evidence is reactions dated by their post (no real reaction time) gets at most `medium`, because nothing in it has an exact date. |
 | `active_7d`, `active_30d`, `active_90d` | Simple yes/no flags. |
 | `recent_activity_evidence_at` | Timestamp of the newest evidence. |
-| `most_recent_exact_activity_at` | Newest post, repost or comment: the latest action with an exact date. Empty for reaction-only profiles. |
+| `most_recent_exact_activity_at` | Newest post, repost, comment or exactly dated reaction: the latest action with an exact date. Empty when the only evidence is reactions dated by their post. |
 | `most_recent_observed_authored_post_at`, `most_recent_post_url` | Their most recent **own** post (reposts excluded). Empty means none was seen in the sample, not that they never posted. |
 | `most_recent_observed_authored_comment_at`, `most_recent_comment_url` | Their most recent comment. |
 
@@ -148,6 +148,7 @@ One row per input profile, in both CSV and JSONL. The important columns first:
 | Column | Meaning |
 |---|---|
 | `post_evidence_count`, `repost_evidence_count`, `comment_evidence_count`, `reaction_evidence_count` | How many of each were fetched (capped by the settings, so these are **sample sizes, not lifetime totals**). |
+| `reaction_exact_dated_count`, `reaction_lower_bound_count` | Of the reactions, how many came with a real reaction time and how many were dated by their post (see the reaction dating rule). They add up to `reaction_evidence_count`. |
 | `recent_post_evidence_count_30d`, `recent_repost_evidence_count_30d`, `recent_comment_evidence_count_30d` | How many of those fall inside the last 30 days. |
 | `recent_reaction_evidence_count_7d`, `_30d`, `_90d` | Same for reactions. |
 
@@ -177,19 +178,20 @@ TypeSafe never sees post text, names or URLs. It only sees **how old each piece 
   "summary": {
     "post_evidence_count": 1, "repost_evidence_count": 0,
     "comment_evidence_count": 1, "reaction_evidence_count": 3,
+    "reaction_exact_dated_count": 1, "reaction_lower_bound_count": 2,
     "recent_reaction_evidence_count_7d": 1, "recent_reaction_evidence_count_30d": 2, ...
   },
   "evidence": [
     {"type": "post", "age_days": 3.2},
     {"type": "comment", "age_days": 40.0},
-    {"type": "reaction", "age_days_at_most": 4.9},
+    {"type": "reaction", "age_days": 1.2},
     {"type": "reaction", "age_days_at_most": 20.1},
     {"type": "reaction", "age_days_at_most": 200.6}
   ]
 }
 ```
 
-Ages are sent unrounded (a post from 30.04 days ago arrives as `30.04`, not `30`), and the 30/90-day windows are tested to the millisecond: that post is *not* "within 30 days". In the output, `days_since_last_activity` is shown to one decimal, rounded **up** for reactions because it is an upper bound. The 30/90-day flags are deliberately **left out** of what TypeSafe sees, so it has to judge the evidence rather than copy an answer. If one of the three sources failed for a profile, or was left out with `--sources` / `--free`, the summary says so (`"sources_unavailable": ["comments"]`) so the confidence answer can reflect it.
+Ages are sent unrounded (a post from 30.04 days ago arrives as `30.04`, not `30`), and the 30/90-day windows are tested to the millisecond: that post is *not* "within 30 days". In the output, `days_since_last_activity` is shown to one decimal, rounded **up** when the newest item is a reaction dated by its post, because then it is an upper bound. The 30/90-day flags are deliberately **left out** of what TypeSafe sees, so it has to judge the evidence rather than copy an answer. If one of the three sources failed for a profile, or was left out with `--sources` / `--free`, the summary says so (`"sources_unavailable": ["comments"]`) so the confidence answer can reflect it.
 
 ### The four questions
 
@@ -211,17 +213,17 @@ flowchart TB
 |---|---|---|
 | What is this person's current activity status? | Choice | `active`: evidence within 30 days · `stale`: newest is 31–90 days old · `inactive`: nothing within 90 days |
 | How frequently are they publicly active? | Score, 4 levels | `minimal`: nothing in 90 days · `low`: one or two actions in 90 days · `moderate`: several actions across 30–90 days · `high`: many actions in 30 days, some within 7 |
-| How strongly does the evidence pin down when they were last active? | Score, 3 levels | `low`: very little, or only reactions on old posts · `medium`: some dated evidence but sparse or one kind · `high`: several exactly-dated posts/comments that agree |
+| How strongly does the evidence pin down when they were last active? | Score, 3 levels | `low`: very little, or only reactions dated by their post · `medium`: some dated evidence but sparse or one kind · `high`: several exactly-dated posts, comments or reactions that agree |
 | Has this person used LinkedIn within roughly the last 30 days, making it a worthwhile channel right now? | Yes/no probability | 0 to 1; counted as "worth reaching out" at 0.4 or above |
 
 ### The reaction dating rule
 
-LinkedIn does not publish when someone reacted to a post. It only tells you the post's date. But a reaction cannot be older than the post it is on, so **the post date is a safe lower bound**:
+A reaction item carries two dates: the post's date (`post.postedAt`) and the reaction's own `createdAt`. Each reaction is dated by one of two cases:
 
-- A like on a post published 5 days ago proves the person was active within the last 5 days. ✔
-- A like on a post published 400 days ago proves nothing recent. It is never counted as recent. ✔
+1. **Exact.** The reaction's `createdAt` is strictly later than the post's date and not in the future. Then it is the real reaction time and the reaction is treated like a comment: exact `age_days` for TypeSafe, no rounding up, counted in `most_recent_exact_activity_at`. The reason says "a reaction 1d ago".
+2. **Lower bound.** `createdAt` is missing, malformed, equal to or earlier than the post's date (the Apify-era data was a copy of the post date). LinkedIn still does not tell you when the reaction happened, but a reaction cannot be older than the post it is on, so **the post date is a safe lower bound**: a like on a post from 5 days ago proves activity within 5 days; a like on a post from 400 days ago proves nothing recent and is never counted as recent. The reaction carries `age_days_at_most`, `days_since_last_activity` is rounded up, and the reason says "a reaction on a post from 5d ago (so the reaction is at most 5d old)".
 
-That is why reaction evidence carries `age_days_at_most` instead of `age_days`, and why reaction-only profiles get `medium` confidence at best.
+HarvestAPI through treg has returned a real reaction time since 2026-12-22 (every sampled reaction fell in case 1). Older raw data, or a provider that stops sending it, falls back to case 2 without any change. `reaction_exact_dated_count` and `reaction_lower_bound_count` say which case each row's reactions took. A profile whose only evidence is case 2 reactions gets `medium` confidence at best, because nothing in it has an exact date.
 
 ### Reposts
 
@@ -285,7 +287,7 @@ Only TypeSafe is called again (a fraction of a cent). treg is not touched. A pro
 - **Probabilities wobble slightly.** The same evidence can score 0.78 one run and 0.83 the next. Treat anything between about 0.35 and 0.45 as "maybe" rather than a firm yes or no.
 - **Only public activity counts.** Reading the feed, DMs and private-mode activity are invisible. A person can be on LinkedIn daily and still come back `no_activity_observed` if they never post, comment or react.
 - **Comments are not returned newest-first.** The code sorts the page it gets (up to 100 comments) before keeping the newest `max_comments`, so the newest comment on that page is kept. A very active commenter's newest comment can still sit on a later page.
-- **Validated on active profiles.** The rules were checked live on 11 real active profiles and on synthetic stale/dormant cases (all matched the date rule) when the data came from Apify. The treg data layer was measured on 2026-12-22 with a 5-profile `--fetch-only` run on all three sources (posts, comments and reactions, paid ids): 15 calls, 15 succeeded, $0.04796 charged; 20 posts kept (3 of them reposts, correctly marked by the provider), 10 comments and 22 reactions kept, one profile with nothing in the last 30 days. Every live comment and reaction carried the fields the code reads (`createdAtTimestamp`, `linkedinUrl`, `actor.linkedinUrl`, `post.postedAt.timestamp`, `post.linkedinUrl`): 0 items rejected, 0 unattributed. One change in the provider's data: reaction items now carry a real `createdAt` (0.02 to 5 days after the post in that sample, never equal to it) where it used to be a copy of the post date. The tool still dates reactions by the post (a safe lower bound, see the rule above); switching to `createdAt` would make reaction ages exact and is a rule change left for the owner. TypeSafe was not run on that data (no key in that environment). No real dormant profile has been through it yet, and the 0.4 threshold has not been checked against reply outcomes: the probability is the model's judgment that LinkedIn is a live channel, not a measured reply rate. If a result looks wrong, the raw data for it is in `out/raw/`.
+- **Validated on active profiles.** The rules were checked live on 11 real active profiles and on synthetic stale/dormant cases (all matched the date rule) when the data came from Apify. The treg data layer was measured on 2026-12-22 with a 5-profile `--fetch-only` run on all three sources (posts, comments and reactions, paid ids): 15 calls, 15 succeeded, $0.04796 charged; 20 posts kept (3 of them reposts, correctly marked by the provider), 10 comments and 22 reactions kept, one profile with nothing in the last 30 days. Every live comment and reaction carried the fields the code reads (`createdAtTimestamp`, `linkedinUrl`, `actor.linkedinUrl`, `post.postedAt.timestamp`, `post.linkedinUrl`): 0 items rejected, 0 unattributed. One change in the provider's data: reaction items now carry a real `createdAt` (0.02 to 5.02 days after the post in that sample, never equal to it) where it used to be a copy of the post date, so the tool now uses it (see the rule above). Recomputed over that saved run: 22 of the 22 kept reactions had an exact reaction time, 0 fell back to the post date; for the one profile whose newest evidence was a reaction, the age is now exact (11.5 days) instead of an upper bound. TypeSafe was not run on that data (no key in that environment). No real dormant profile has been through it yet, and the 0.4 threshold has not been checked against reply outcomes: the probability is the model's judgment that LinkedIn is a live channel, not a measured reply rate. If a result looks wrong, the raw data for it is in `out/raw/`.
 - **Failures are per call.** A refused call (ceiling too low, allowance spent, provider error, timeout) marks only that profile's source as unknown; the rest of the batch is unaffected. 429 and 5xx answers are retried twice. One malformed item is dropped and counted, never fatal.
 
 ---
@@ -315,8 +317,8 @@ out/                      results and raw data (git-ignored)
 
 If you want to reimplement this in another language or stack, the pieces are:
 
-1. **Fetch**: call the three treg endpoints once per profile (`POST https://treg.to/call/treg.linkedin.user.posts` with `{"linkedin_handle", "limit"}`; `GET .../harvestapi.linkedin.user.comments?profile=<url>&page=1&postedLimit=month`; `GET .../harvestapi.linkedin.user.reactions?profile=<url>&page=1`), with `X-Treg-Token` and `X-Treg-Route-Max-Cost` headers. The routed posts answer is normalised (`output.posts[]` with `kind` = `post` or `repost`, `url`, `posted_at`, `author_url`); comments and reactions come in HarvestAPI's native shape (`elements[]`). Stamp each item with the profile it was fetched for. Reaction items carry a `createdAt`; in older data it was a copy of the post's date, in the 2026-12-22 sample it is a later, real-looking reaction time. This tool dates reactions by the post date either way.
-2. **Compute**: for each profile, turn every item into `{type, age_days}` (reactions: `age_days_at_most`, from the post date), then derive the newest, the windows and the counts.
+1. **Fetch**: call the three treg endpoints once per profile (`POST https://treg.to/call/treg.linkedin.user.posts` with `{"linkedin_handle", "limit"}`; `GET .../harvestapi.linkedin.user.comments?profile=<url>&page=1&postedLimit=month`; `GET .../harvestapi.linkedin.user.reactions?profile=<url>&page=1`), with `X-Treg-Token` and `X-Treg-Route-Max-Cost` headers. The routed posts answer is normalised (`output.posts[]` with `kind` = `post` or `repost`, `url`, `posted_at`, `author_url`); comments and reactions come in HarvestAPI's native shape (`elements[]`). Stamp each item with the profile it was fetched for. Reaction items carry a `createdAt` next to `post.postedAt`; in older data it was a copy of the post's date, since 2026-12-22 it is the real reaction time.
+2. **Compute**: for each profile, turn every item into `{type, age_days}`. For a reaction, use `createdAt` as the exact date when it is strictly later than the post's date (and not in the future); otherwise use the post date as `age_days_at_most`. Count the two cases. Then derive the newest, the windows and the counts; round the displayed age up only when the newest item is a lower-bound reaction.
 3. **Judge**: send the ages and counts to TypeSafe's `POST /v1/systemone` with the four questions from `config.toml` (one Choice, two Scores, one yes/no). Round each Score to its nearest label; compare the yes/no probability to your threshold.
 4. **Explain**: build the reason sentence-by-sentence from the row's own numbers.
 
