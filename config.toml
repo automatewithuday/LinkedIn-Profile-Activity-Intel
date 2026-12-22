@@ -1,20 +1,20 @@
 # USER-OWNED. Coding agents: propose changes, never edit these values unprompted.
 
 [fetch]
-max_posts = 5          # per profile
-max_comments = 5
+max_posts = 5          # per profile: the `limit` sent to treg.linkedin.user.posts, and the most kept of any source
+max_comments = 5       # HarvestAPI returns one page (up to 100) per call; the newest max_* inside posted_limit are kept
 max_reactions = 5      # every live profile hit the old cap of 10; the verdict comes from the newest item, counts only feed activity_level
-chunk_size = 50        # profiles per Apify actor run
-posted_limit = "month" # only fetch (and pay for) items from the last 30 days: "24h" / "week" / "month" / "" (everything).
-                       # With "month", a profile with nothing in 30 days returns no items and costs ~nothing, but
-                       # stale (31-90d) and inactive (>90d) collapse into no_activity_observed.
-include_reposts = true
-include_quote_posts = true
+posted_limit = "month" # keep only items from the last 30 days: "24h" / "week" / "month" / "" (everything).
+                       # treg bills per call, not per item, so this no longer saves money. It keeps the statuses meaningful:
+                       # with "month", a profile with nothing in 30 days is no_activity_observed, and stale (31-90d) and
+                       # inactive (>90d) collapse into it. Sent upstream to the comments endpoint, applied in code to all three.
 
-[prices_usd_per_1000]  # HarvestAPI pay-per-event prices, used for --dry-run and the per-run spend cap
-posts = 1.50
-comments = 2.00
-reactions = 2.00
+[prices_usd_per_call]  # treg list prices (catalog_get, 2026-12-22), one call per profile per source. Used for --dry-run and
+                       # sent as X-Treg-Route-Max-Cost on every call: treg refuses, without charging, a route that would cost more.
+posts = 0.004          # treg.linkedin.user.posts routes to crawl4ai at $0.00099 first, HarvestAPI at $0.004 as fallback;
+                       # 200 calls/day are free with --free
+comments = 0.004       # harvestapi.linkedin.user.comments, flat per call, empty answers included
+reactions = 0.004      # harvestapi.linkedin.user.reactions, flat per call, empty answers included
 
 # Activity windows are fixed in code at 7 / 30 / 90 days: the output field names (active_30d, ..._count_30d)
 # and the question text below all depend on them, so they are deliberately not configurable.
@@ -27,7 +27,7 @@ workers = 8
 # --- TypeSafe questions. State sent per profile: {"summary": {...}, "evidence": [...]} ---
 # evidence items: posts/reposts/comments carry exact "age_days"; reactions carry "age_days_at_most"
 # (LinkedIn exposes no reaction timestamp; a reaction cannot be older than the post it is on).
-# Ages are days with one decimal (30.9 = just over 30 days). summary may list "sources_unavailable" when an actor failed.
+# Ages are days with one decimal (30.9 = just over 30 days). summary may list "sources_unavailable" when a treg call failed or a source was left out.
 
 [questions.activity_status]
 type = "choice"

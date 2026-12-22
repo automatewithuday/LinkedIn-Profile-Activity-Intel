@@ -8,12 +8,12 @@ If you run LinkedIn outreach campaigns, you only want to reach people who actual
 
 Give it a list of LinkedIn profile URLs. For each one it tells you:
 
-- **Is this person worth contacting on LinkedIn right now?** — yes/no, a probability, and a plain-English reason
-- **When were they last active, and how?** — their own post, a repost, a comment, or a reaction
-- **How active are they?** — status (`active`, or `no_activity_observed` when nothing public in the last 30 days), level and confidence
-- **The evidence** — dates, counts and links to their most recent post and comment
+- **Is this person worth contacting on LinkedIn right now?** yes/no, a probability, and a plain-English reason
+- **When were they last active, and how?** their own post, a repost, a comment, or a reaction
+- **How active are they?** status (`active`, or `no_activity_observed` when nothing public in the last 30 days), level and confidence
+- **The evidence**: dates, counts and links to their most recent post and comment
 
-No LinkedIn login or cookies. You bring two API keys ([Apify](https://apify.com) and [TypeSafe](https://typesafe.ai)) and pay only their usage: **at most $0.03 per profile**, and about a tenth of a cent for anyone with nothing public in the last 30 days.
+No LinkedIn login or cookies. You bring two accounts ([treg](https://treg.to) for the LinkedIn data and [TypeSafe](https://typesafe.ai) for the judgments) and pay only their usage: **at most $0.012 per profile** (three treg calls at $0.004 each, the price is per call, not per item), and **posts alone are free for up to 200 profiles a day** with `--free`.
 
 Example output for one profile (a person who likes and comments but rarely posts):
 
@@ -27,7 +27,7 @@ Example output for one profile (a person who likes and comments but rarely posts
 flowchart LR
     A[/"leads.csv<br/>LinkedIn profile URLs"/] --> B
 
-    subgraph B["1 · Collect evidence (Apify · HarvestAPI actors)"]
+    subgraph B["1 · Collect evidence (treg · LinkedIn endpoints)"]
         direction TB
         B1[Profile Posts]
         B2[Profile Comments]
@@ -44,7 +44,7 @@ Three parts, each doing only what it is good at:
 
 | Step | Who does it | Why |
 |---|---|---|
-| Collect posts, comments and reactions | Three [HarvestAPI](https://apify.com/harvestapi) actors on Apify | They scrape public LinkedIn activity without an account. |
+| Collect posts, comments and reactions | Three LinkedIn endpoints on [treg](https://treg.to): `treg.linkedin.user.posts` (routed across providers, cheapest first), `harvestapi.linkedin.user.comments`, `harvestapi.linkedin.user.reactions` | One call per profile per source, public activity only, no LinkedIn account. treg holds the provider keys and caps every call's price. |
 | Work out dates, time windows and counts | Ordinary Python | Arithmetic should be exact and free. No AI needed. |
 | Decide status, level, confidence and "worth reaching out" | [TypeSafe](https://docs.typesafe.ai) (the Jev model) | These are judgment calls about messy evidence. TypeSafe returns typed answers and probabilities, not free text, so the result is structured and cheap (about $0.00002 per profile). |
 | Write the reason | Ordinary Python | TypeSafe cannot write sentences. The reason is assembled from the numbers in the same row, so every sentence is traceable and identical runs give identical text. |
@@ -55,13 +55,13 @@ There is no large language model, no prompt, and no generated text anywhere in t
 
 ## Quick start
 
-You need [uv](https://docs.astral.sh/uv/) (Python package manager) and two API keys.
+You need [uv](https://docs.astral.sh/uv/) (Python package manager), a treg account and a TypeSafe key.
 
 **1. Get your keys**
 
 | Key | Where | What it pays for |
 |---|---|---|
-| `APIFY_TOKEN` | [Apify Console → Settings → Integrations](https://console.apify.com/account/integrations) | The three HarvestAPI actors, billed per item fetched |
+| `TREG_API_KEY` | [treg](https://treg.to): create a team API key. Or install the `treg` CLI and run `treg login` once; with no key in `.env` the script calls the CLI instead | The three LinkedIn endpoints, billed per call from your prepaid treg balance |
 | `TYPESAFE_API_KEY` | [TypeSafe](https://typesafe.ai) account | The judgments, billed per input token (negligible) |
 
 **2. Install**
@@ -70,15 +70,23 @@ You need [uv](https://docs.astral.sh/uv/) (Python package manager) and two API k
 git clone https://github.com/automatewithuday/LinkedIn-Profile-Activity-Intel.git
 cd LinkedIn-Profile-Activity-Intel
 uv sync
-cp .env.example .env        # then paste your two keys into .env
+cp .env.example .env        # then paste your keys into .env (TREG_API_KEY can stay empty if you used `treg login`)
 ```
 
 **3. Check the cost, then run**
 
 ```sh
-uv run activity_intel.py leads.csv --dry-run            # prints profile count and the maximum Apify cost; spends nothing
+uv run activity_intel.py leads.csv --dry-run            # prints profile count, the treg estimate and the hard cap; spends nothing
 uv run --env-file .env activity_intel.py leads.csv      # runs it; writes out/<timestamp>.csv and .jsonl
 ```
+
+Want to try it for free first? `--free` fetches posts only through treg's daily free allowance (200 calls a day), so up to 200 profiles cost nothing on treg:
+
+```sh
+uv run --env-file .env activity_intel.py leads.csv --free --limit 50
+```
+
+Rows from a `--free` run carry `data_quality_warning` and `sources_unavailable: ["comments", "reactions"]`, because a person who only comments or reacts is invisible to it. Use the full run before you trust a "no activity".
 
 That's it. Open the CSV. The first columns are the verdict, the probability and the reason.
 
@@ -99,7 +107,10 @@ Useful options:
 --limit 20                 only the first 20 profiles (good for a trial)
 --out results/             write output somewhere else (default: out/)
 --config my.toml           use a different settings file (default: config.toml)
---from-raw out/raw/<run>   re-judge a previous run's data without paying Apify again (see below)
+--sources posts,comments   fetch only these sources (default: posts,comments,reactions); the others are marked unavailable
+--free                     posts only, through treg's free daily allowance (200 calls/day); $0.001 ceiling per call
+--fetch-only               fetch and save the raw data, skip TypeSafe; judge later with --from-raw
+--from-raw out/raw/<run>   re-judge a previous run's data without calling treg again (see below)
 ```
 
 ---
@@ -178,7 +189,7 @@ TypeSafe never sees post text, names or URLs. It only sees **how old each piece 
 }
 ```
 
-Ages are sent unrounded (a post from 30.04 days ago arrives as `30.04`, not `30`), and the 30/90-day windows are tested to the millisecond: that post is *not* "within 30 days". In the output, `days_since_last_activity` is shown to one decimal, rounded **up** for reactions because it is an upper bound. The 30/90-day flags are deliberately **left out** of what TypeSafe sees, so it has to judge the evidence rather than copy an answer. If one of the three sources failed for a profile, the summary says so (`"sources_unavailable": ["comments"]`) so the confidence answer can reflect it.
+Ages are sent unrounded (a post from 30.04 days ago arrives as `30.04`, not `30`), and the 30/90-day windows are tested to the millisecond: that post is *not* "within 30 days". In the output, `days_since_last_activity` is shown to one decimal, rounded **up** for reactions because it is an upper bound. The 30/90-day flags are deliberately **left out** of what TypeSafe sees, so it has to judge the evidence rather than copy an answer. If one of the three sources failed for a profile, or was left out with `--sources` / `--free`, the summary says so (`"sources_unavailable": ["comments"]`) so the confidence answer can reflect it.
 
 ### The four questions
 
@@ -220,23 +231,23 @@ A repost is the person's own action, so it counts as activity, dated by when the
 
 ## Cost
 
-Apify charges per item fetched. With the default caps of 5 posts, 5 comments and 5 reactions per profile:
+treg charges per call, one call per profile per source, and the price is fixed whether the call returns 50 items or none. With the defaults:
 
-| Item | Price | Per profile (max) |
-|---|---|---|
-| Posts | $1.50 per 1,000 | $0.0075 |
-| Comments | $2.00 per 1,000 | $0.0100 |
-| Reactions | $2.00 per 1,000 | $0.0100 |
-| TypeSafe | $0.042 per million tokens | ~$0.00002 |
-| **Total** | | **≈ $0.03, or $28 per 1,000 profiles** |
+| Source | treg endpoint | Price per call | Per profile |
+|---|---|---|---|
+| Posts | `treg.linkedin.user.posts` (routed: crawl4ai at $0.00099, HarvestAPI at $0.004 as fallback) | $0.00099 to $0.004 | at most $0.004 |
+| Comments | `harvestapi.linkedin.user.comments` | $0.004 | $0.004 |
+| Reactions | `harvestapi.linkedin.user.reactions` | $0.004 | $0.004 |
+| TypeSafe | | $0.042 per million tokens | ~$0.00002 |
+| **Total** | | | **at most $0.012, or $12 per 1,000 profiles** |
 
-That is the maximum. `fetch.posted_limit = "month"` (the default) asks the actors for items from the last 30 days only, so a
-profile with nothing recent returns nothing and costs close to nothing (at most the posts actor's $0.001 no-result fee). A list that is mostly
-dormant lands well under the maximum: the people you were going to skip are the ones you barely pay for. The price is that
-`stale` and `inactive` can no longer be told apart (both become `no_activity_observed`); set `posted_limit = ""` to fetch
-everything and get them back at full price. `--dry-run` prints two numbers: the **estimate** (what the caps above add up to) and the **hard cap** (the most Apify is authorised to charge: each actor run gets estimate + 25% + $0.05 headroom, so for one profile that is $0.18 even though the estimate is $0.03). The cap exists so a surprise can't run away; the estimate is what you should expect to pay.
+Prices are treg's list prices on 2026-12-22 (`treg catalog get <id>`), kept in `config.toml` under `[prices_usd_per_call]`. Every call carries an `X-Treg-Route-Max-Cost` header set to that price, so treg refuses, without charging, any route that would cost more. That makes the two numbers `--dry-run` prints the same by construction: the **estimate** (profiles x sources x listed price) is also the **hard cap** (the most treg can charge for the run). Posts usually come in cheaper because treg tries the $0.00099 provider first.
 
-For comparison, LinkedPulse's equivalent check costs $0.03 per profile flat; this tool costs the same at most, less for quiet profiles, and gives you the evidence, the reason, and full control over the rules.
+`--free` uses the `:free` form of the posts endpoint (treg sponsors 200 calls a day on it) with a $0.001 ceiling, so a run that outlives the allowance stops instead of silently paying. Comments and reactions have no free form on treg; `--free` leaves them out.
+
+`fetch.posted_limit = "month"` (the default) keeps only items from the last 30 days. Unlike the Apify version this tool grew out of, that no longer changes the bill (treg bills the call, not the items); it is kept so the statuses keep their meaning: `stale` and `inactive` collapse into `no_activity_observed`, and the reason text says "in the last 30 days". Set `posted_limit = ""` to keep everything and get them back at the same price.
+
+For comparison, LinkedPulse's equivalent check costs $0.03 per profile flat; this tool costs at most $0.012, and gives you the evidence, the reason, and full control over the rules.
 
 ---
 
@@ -246,22 +257,22 @@ Everything tunable is in one file with comments. The 7/30/90-day windows are fix
 
 | Setting | Default | What it does |
 |---|---|---|
-| `fetch.max_posts / max_comments / max_reactions` | 5 / 5 / 5 | How many of each to fetch per profile. Higher = more evidence, more cost. |
-| `fetch.posted_limit` | `month` | Only fetch items from this window: `24h`, `week`, `month`, or `""` for everything. Items outside it are never billed. |
-| `fetch.chunk_size` | 50 | Profiles per Apify run. |
+| `fetch.max_posts / max_comments / max_reactions` | 5 / 5 / 5 | How many of each to keep per profile (the newest inside the window). `max_posts` is also the `limit` sent to treg. Comments and reactions come one page (up to 100) per call, so the cap trims, it does not change the price. |
+| `fetch.posted_limit` | `month` | Keep only items from this window: `24h`, `week`, `month`, or `""` for everything. Applied in code to all three sources (and sent upstream to the comments endpoint). |
+| `prices_usd_per_call.*` | 0.004 each | treg list prices; used for `--dry-run` and sent as `X-Treg-Route-Max-Cost` on every call. |
 | `judge.outreach_ready_threshold` | 0.4 | Probability at which `linkedin_outreach_ready` becomes `true`. Raise it to be pickier. |
 | `judge.workers` | 8 | Parallel TypeSafe calls. |
 | `[questions.*]` | see file | The exact wording of the four TypeSafe questions and their answer definitions. |
 
 ### Re-judging without paying again
 
-Every run saves the raw fetched data under `out/raw/<timestamp>/`, with a `manifest.json` recording which profiles were queried, every Apify run id and status, the time, and the config used. It also records the charge counters Apify reported at run end, but those lag by minutes and often read 0, so each entry says `charges_final: false`; check the Apify Console for the real bill. If you change a threshold or reword a question, re-run on that data for free:
+Every run saves the raw fetched data under `out/raw/<timestamp>/`, with a `manifest.json` recording which profiles were queried, every treg call (endpoint, call id, HTTP status, the ceiling sent, what treg charged, items returned and kept), the total spent, the time, and the config used. The charge comes from treg's own response (`charged_micro` / `x-treg-cost-micro`), so it is the real bill, not an estimate. If you change a threshold or reword a question, re-run on that data for free:
 
 ```sh
 uv run --env-file .env activity_intel.py leads.csv --from-raw out/raw/20260922-002108
 ```
 
-Only TypeSafe is called again (a fraction of a cent). Apify is not touched. A profile in your input that the cache never collected comes back as a `502` "not collected" row, not as "no activity".
+Only TypeSafe is called again (a fraction of a cent). treg is not touched. A profile in your input that the cache never collected comes back as a `502` "not collected" row, not as "no activity". `--fetch-only` is the other half: collect now, judge later.
 
 ---
 
@@ -271,9 +282,9 @@ Only TypeSafe is called again (a fraction of a cent). Apify is not touched. A pr
 - **Activity level saturates.** At the default caps, anyone reasonably active fills the whole sample inside 30 days and scores `high`. To rank active people against each other, sort by `outreach_ready_probability` instead.
 - **Probabilities wobble slightly.** The same evidence can score 0.78 one run and 0.83 the next. Treat anything between about 0.35 and 0.45 as "maybe" rather than a firm yes or no.
 - **Only public activity counts.** Reading the feed, DMs and private-mode activity are invisible. A person can be on LinkedIn daily and still come back `no_activity_observed` if they never post, comment or react.
-- **Comments are not returned newest-first.** With a small `max_comments`, the newest comment can be missed. Raise the cap if the exact latest comment matters to you.
-- **Validated on active profiles.** The rules were checked live on 11 real active profiles and on synthetic stale/dormant cases (all matched the date rule). No real dormant profile has been through it yet, and the 0.4 threshold has not been checked against reply outcomes: the probability is the model's judgment that LinkedIn is a live channel, not a measured reply rate. If a result looks wrong, the raw data for it is in `out/raw/`.
-- **Failures are per profile.** A failed Apify run (`FAILED`, `TIMED-OUT`, aborted by the spend cap) marks only the profiles in that run as unknown; the rest of the batch is unaffected. One malformed item is dropped and counted, never fatal. A "successful" run that quietly skipped some profiles (seen live: HarvestAPI rate limits) is caught from the run log, retried once, and otherwise flagged.
+- **Comments are not returned newest-first.** The code sorts the page it gets (up to 100 comments) before keeping the newest `max_comments`, so the newest comment on that page is kept. A very active commenter's newest comment can still sit on a later page.
+- **Validated on active profiles.** The rules were checked live on 11 real active profiles and on synthetic stale/dormant cases (all matched the date rule) when the data came from Apify. The treg data layer was checked on 2026-12-22 with a 5-profile `--free --fetch-only` run: 5 calls, 5 succeeded, $0.000000 charged, 20 posts kept (3 of them reposts, correctly marked by the provider), one profile with nothing in the last 30 days. Comments and reactions through treg have not been run live here (they have no free form and the test budget was zero); their item shape is HarvestAPI's, the same the Apify actors returned, and is covered by tests. No real dormant profile has been through it yet, and the 0.4 threshold has not been checked against reply outcomes: the probability is the model's judgment that LinkedIn is a live channel, not a measured reply rate. If a result looks wrong, the raw data for it is in `out/raw/`.
+- **Failures are per call.** A refused call (ceiling too low, allowance spent, provider error, timeout) marks only that profile's source as unknown; the rest of the batch is unaffected. 429 and 5xx answers are retried twice. One malformed item is dropped and counted, never fatal.
 
 ---
 
@@ -290,10 +301,10 @@ So you can say things like *"check which of the people in prospects.csv are wort
 ```
 activity_intel.py         the whole tool (~450 lines): load → fetch → compute → judge → explain → write
 config.toml               all tunable values and the TypeSafe question wording
-test_activity_intel.py    offline tests (uv run pytest -q) — no network, no keys needed
+test_activity_intel.py    offline tests (uv run pytest -q): no network, no keys needed
 AGENTS.md                 instructions for coding agents (CLAUDE.md imports it)
 .github/workflows/        runs the offline tests on every push
-.env.example              template for your two keys
+.env.example              template for your keys (TREG_API_KEY, TYPESAFE_API_KEY)
 example_leads.csv         a two-row sample input
 out/                      results and raw data (git-ignored)
 ```
@@ -302,10 +313,10 @@ out/                      results and raw data (git-ignored)
 
 If you want to reimplement this in another language or stack, the pieces are:
 
-1. **Fetch** — call the three HarvestAPI actors ([posts](https://apify.com/harvestapi/linkedin-profile-posts), [comments](https://apify.com/harvestapi/linkedin-profile-comments), [reactions](https://apify.com/harvestapi/linkedin-profile-reactions)) with your list of URLs. Every returned item has a `query` field echoing which profile it came from; use that to attribute items. Reposts have `repostedBy` and `repostedAt`. Reaction items have a `createdAt`, but it is just a copy of the post's date, so don't treat it as the reaction time.
-2. **Compute** — for each profile, turn every item into `{type, age_days}` (reactions: `age_days_at_most`, from the post date), then derive the newest, the windows and the counts.
-3. **Judge** — send the ages and counts to TypeSafe's `POST /v1/systemone` with the four questions from `config.toml` (one Choice, two Scores, one yes/no). Round each Score to its nearest label; compare the yes/no probability to your threshold.
-4. **Explain** — build the reason sentence-by-sentence from the row's own numbers.
+1. **Fetch**: call the three treg endpoints once per profile (`POST https://treg.to/call/treg.linkedin.user.posts` with `{"linkedin_handle", "limit"}`; `GET .../harvestapi.linkedin.user.comments?profile=<url>&page=1&postedLimit=month`; `GET .../harvestapi.linkedin.user.reactions?profile=<url>&page=1`), with `X-Treg-Token` and `X-Treg-Route-Max-Cost` headers. The routed posts answer is normalised (`output.posts[]` with `kind` = `post` or `repost`, `url`, `posted_at`, `author_url`); comments and reactions come in HarvestAPI's native shape (`elements[]`). Stamp each item with the profile it was fetched for. Reaction items have a `createdAt`, but it is just a copy of the post's date, so don't treat it as the reaction time.
+2. **Compute**: for each profile, turn every item into `{type, age_days}` (reactions: `age_days_at_most`, from the post date), then derive the newest, the windows and the counts.
+3. **Judge**: send the ages and counts to TypeSafe's `POST /v1/systemone` with the four questions from `config.toml` (one Choice, two Scores, one yes/no). Round each Score to its nearest label; compare the yes/no probability to your threshold.
+4. **Explain**: build the reason sentence-by-sentence from the row's own numbers.
 
 ---
 
@@ -314,13 +325,14 @@ If you want to reimplement this in another language or stack, the pieces are:
 | Message | Cause | Fix |
 |---|---|---|
 | `No environment file found at: .env` | `.env` doesn't exist in the project folder | `cp .env.example .env` and add your keys |
-| `APIFY_TOKEN not set` / `TYPESAFE_API_KEY not set` | Key missing from `.env`, or you forgot `--env-file .env` | Add the key; run with `uv run --env-file .env ...` |
-| `ForbiddenError: Too many outstanding invoices` | Your Apify account has unpaid invoices | Settle them in Apify Console → Billing. Nothing was charged. |
+| `TYPESAFE_API_KEY not set` | Key missing from `.env`, or you forgot `--env-file .env` | Add the key; run with `uv run --env-file .env ...`, or pass `--fetch-only` to collect now and judge later |
+| `TREG_API_KEY not set and no treg CLI on PATH` | Neither a key in `.env` nor a logged-in CLI | Add the key, or install the CLI and run `treg login` |
+| `[fetch] posts failed for <user>: HTTP 402: ...` | treg could not serve the call within the `X-Treg-Route-Max-Cost` ceiling, or the prepaid balance is empty | Check `treg balance`; compare `prices_usd_per_call` in `config.toml` with `treg catalog get <endpoint>`. Nothing was charged. |
+| `[fetch] posts failed for <user>: HTTP 400: sponsored_not_offered` | `:free` on an endpoint treg does not sponsor | Only posts have a free form; run without `--free` |
 | `no LinkedIn /in/ URLs found in input` | Input has no personal profile URLs, or the CSV column isn't named `linkedin_url` | Check the file |
-| `[attribute] N items matched no input profile` | With `--from-raw`: the cache holds profiles you did not list this time (normal). On a live run: HarvestAPI changed its output format | Live run: inspect `out/raw/<run>/*.json` and open an issue |
-| `[fetch] posts failed for N profiles: run … FAILED` | That Apify run ended without `SUCCEEDED` (actor error, timeout, or the spend cap stopped it) | Those profiles get `502`; re-run just them. Run id and status are in `out/raw/<run>/manifest.json` |
-| Row has `502` with `collection unverified: no posts returned and the run log was unavailable` | Apify returned the data but not the run log, and this profile had nothing in that source; without the log we can't tell "no posts" from "skipped" | Re-run those profiles, or check the run in Apify Console |
-| `[fetch] posts: actor skipped N profiles, retrying once` | HarvestAPI's backend was busy (`Too many queued requests`) and returned nothing for those profiles even though the run "succeeded" | Automatic: they are retried once in their own run. If that fails too they get `502` with `actor errors for N profiles` |
+| `[attribute] N items matched no input profile` | With `--from-raw`: the cache holds profiles you did not list this time (normal). On a live run: a provider changed its output format | Live run: inspect `out/raw/<run>/*.json` and open an issue |
+| `[fetch] comments failed for <user>: HTTP 5xx` or `TimeoutError` | Provider or network trouble after two retries | That profile's source gets `502`; re-run just them. Call id and status are in `out/raw/<run>/manifest.json` |
+| Row has `502` with `not fetched: source left out by --sources` | You ran with `--free` or `--sources` | Expected: the row was judged on the sources you asked for and flagged |
 | `[from-raw] no manifest.json` | Cache made by an older version | Still works, but profiles missing from the cache look like "no activity"; re-fetch to get a manifest |
 | Row has `status_code: 502` | A data source or TypeSafe failed for that profile (`error` says which) | Re-run; the row's verdict is blank rather than wrong |
 | Row has `status_code: 500` | Unexpected error for that one profile (`error` has the exception) | Open an issue with the row and its raw items |
@@ -329,4 +341,4 @@ If you want to reimplement this in another language or stack, the pieces are:
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Use it, change it, sell with it; just keep the notice.
+MIT, see [LICENSE](LICENSE). Use it, change it, sell with it; just keep the notice.
